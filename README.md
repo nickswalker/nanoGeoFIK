@@ -274,7 +274,7 @@ array<array<double, 7>, 8> qsols;
 nsols = franka_ik_q4(r, ROE, q4, qsols);
 ```
 
-The result is stored in `qsols`. `nan` is assigned to joint angles that are outside the joint limits, and to entire solutions that cannot be assamblied.
+The result is stored in `qsols`. `nan` is assigned to joint angles that are outside the joint limits, and to entire solutions that cannot be assembled.
 
 ## Cite this work
 
