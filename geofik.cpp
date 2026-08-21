@@ -759,9 +759,9 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   array<double, 3> sol2;
   for (auto L : Ls) {
     tmp = (-L * L + a7 * a7 + l_SpQ * l_SpQ) / (2 * a7 * l_SpQ);
-    if ((tmp - 1) * (tmp - 1) < SING_TOL)
+    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1;
-    else if ((tmp + 1) * (tmp + 1) < SING_TOL)
+    else if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
       tmp = -1;
     if (tmp * tmp > 1) continue;
     alphas[0] = acos(tmp);
@@ -987,7 +987,7 @@ static array<double, 2> theta_err_from_q7_explore_around_sing(
     l = Norm(r6);
     tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
     if (tmp > 1) {
-      if ((tmp - 1) * (tmp - 1) < SING_TOL)
+      if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
         tmp = 1;
       else {
         q7j += q7step / (2 * n_fine);
@@ -1065,7 +1065,7 @@ static array<double, 2> theta_err_from_q7(
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   // cout << "\ttmp at triangle condition = " << tmp << endl;
   if (tmp > 1) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL)
+    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1;
     else
       return array<double, 2>{1e10, 1e10};
@@ -1427,7 +1427,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (tmp > 1) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL) {
+    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL) {
       tmp = 1;
     } else {
       geofik_log() << "ERROR: unable to assembly kinematic chain";
@@ -1715,9 +1715,9 @@ static unsigned int franka_J_ik_q6_parallel(
   array<double, 3> sol2;
   for (auto L : Ls) {
     tmp = (-L * L + a7 * a7 + l_SpQ * l_SpQ) / (2 * a7 * l_SpQ);
-    if ((tmp - 1) * (tmp - 1) < SING_TOL)
+    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1;
-    else if ((tmp + 1) * (tmp + 1) < SING_TOL)
+    else if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
       tmp = -1;
     if (tmp * tmp > 1) continue;
     alphas[0] = acos(tmp);
