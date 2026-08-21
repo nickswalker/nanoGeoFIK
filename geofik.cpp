@@ -15,12 +15,12 @@
 
 #include "geofik.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
-#include <vector>
 
 using namespace std;
 
-// Define to opt into verbose error logs
 #ifdef GEOFIK_VERBOSE
 static std::ostream& geofik_log() { return std::cerr; }
 #else
@@ -47,16 +47,29 @@ constexpr double b1 = 0.3265918706887849;
 constexpr double b2 = 0.39276233271534583;
 // beta1 = arctan(a4/d3)
 constexpr double beta1 = 0.25537561488738186;
-constexpr double inv_b1 = 1.0 / b1;
-constexpr double sin_beta1 = a4 / b1;
-constexpr double cos_beta1 = d3 / b1;
 // beta2 = arctan(a5/d5)
 constexpr double beta2 = 0.21162680876562978;
+// Exact trigonometric values implied by beta2 = atan(a5 / d5).
+constexpr double sin_beta2 = a5 / b2;
+constexpr double cos_beta2 = d5 / b2;
 
-// tolerance for entering in singularity mode
+// Tolerance for entering singularity mode.
 constexpr double SING_TOL = 1e-5;
 
-// Inverse-trig arguments may exceed their domain only by roundoff.
+// The shoulder fallback divides by the horizontal projection of the third joint
+// axis. Double precision remains well-conditioned far closer to zero than the
+// geometric assembly tests above; using their 1e-5 tolerance here needlessly
+// replaced valid near-singular solutions with an arbitrary q1 value.
+constexpr double SHOULDER_SING_TOL = 1e-8;
+
+// The closed-form q6 construction contains 1/sin(q6), so use its parallel
+// fallback only in the narrow region where that construction is genuinely
+// ill-conditioned. Reusing SING_TOL here created an avoidable no-solution band
+// for requested q6 values between roughly 1e-6 and 1e-5 rad.
+constexpr double WRIST_PARALLEL_TOL = 1e-6;
+
+// Inverse-trig domain clamps are for floating-point overshoot only. A looser
+// geometric tolerance admits roots that do not assemble into the requested arm.
 constexpr double TRIG_DOMAIN_TOL = 1e-8;
 
 static bool clamp_trig_roundoff(double& value) {
@@ -70,52 +83,69 @@ static bool clamp_trig_roundoff(double& value) {
   return true;
 }
 
+// A reconstructed joint angle can land a few ulps outside an inclusive hardware
+// limit even when the source configuration lies exactly on that limit. Keep the
+// tolerance far below any mechanically meaningful angle and clamp only that
+// round-off-sized overshoot back to the boundary.
+constexpr double JOINT_LIMIT_TOL = 1e-10;
+
 // error threshold for swivel angle solver
-// constexpr double ERR_THRESH = 0.01; // this slightly smaller than 1deg
-constexpr double ERR_THRESH =
-    0.002;  // this slightly smaller than (3deg)*(3deg)
-
+// Upstream squared the swivel error and used 0.002 here
+// ("slightly smaller than (3deg)*(3deg)"). The error is no longer squared (see
+// theta_err_from_q7), so this is the same acceptance band expressed as an
+// angle: sqrt(0.002) = 0.0447 rad, slightly under 3 deg. See README.md.
+constexpr double ERR_THRESH = 0.0447;  // slightly smaller than 3deg
+const double TAN_ERR_THRESH = tan(ERR_THRESH);
 // max number of points in discretisation for swivel angle solver
-constexpr unsigned int MAX_N_POINTS = 1000;
+const unsigned int MAX_N_POINTS = GEOFIK_MAX_N_POINTS;
 
-constexpr array<double, 7> q_low = {-2.8973, -1.7628, -2.8973, -3.0718,
-                                    -2.8973, -0.0175, -2.8973};
-constexpr array<double, 7> q_up = {2.8973, 1.762,  2.8973, -0.0698,
-                                   2.8973, 3.7525, 2.8973};
-constexpr array<double, 7> q_mid = {0.0, 0.0, 0.0, -1.5708, 0.0, 1.8675, 0.0};
+// These were `const` in upstream and hard-coded to the
+// Panda joint limits. They are now mutable and settable via
+// geofik_set_joint_limits so callers can switch to FR3 limits.
+// Defaults remain the Panda values, so behavior is identical to upstream unless
+// the setter is called. q_mid is the per-joint center used by check_limits to
+// pick the 2*pi representative of an angle.
+//
+// They are `thread_local` so each thread carries
+// its own limit configuration; a thread must call geofik_set_joint_limits
+// itself to change its limits. This lets concurrent threads solve safely
+// without locking.
+thread_local array<double, 7> q_low = {-2.8973, -1.7628, -2.8973, -3.0718,
+                                       -2.8973, -0.0175, -2.8973};
+// q_up[1] read 1.762 upstream, a typo for the
+// Panda's 1.7628. It is wrong for anyone
+// reading these defaults. See README.md.
+thread_local array<double, 7> q_up = {2.8973, 1.7628, 2.8973, -0.0698,
+                                      2.8973, 3.7525, 2.8973};
+thread_local array<double, 7> q_mid = {0.0, 0.0,    0.0, -1.5708,
+                                       0.0, 1.8675, 0.0};
 
-// Jacobian at home configuration (orientation only)
-static const Eigen::Matrix<double, 3, 7> J0_S(
-    {{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
-     {0.0, 1.0, 0.0, -1.0, 0.0, -1.0, 0.0},
-     {1.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0}});
-
-static Eigen::Matrix3d R_axis_angle(const Eigen::Vector3d& s, double theta) {
-  double x = s[0];
-  double y = s[1];
-  double z = s[2];
-  double ct = cos(theta);
-  double st = sin(theta);
-  double one_minus_ct = 1 - ct;
-  Eigen::Matrix3d R;
-  R << ct + x * x * one_minus_ct, x * y * one_minus_ct - z * st,
-      x * z * one_minus_ct + y * st, y * x * one_minus_ct + z * st,
-      ct + y * y * one_minus_ct, y * z * one_minus_ct - x * st,
-      z * x * one_minus_ct - y * st, z * y * one_minus_ct + x * st,
-      ct + z * z * one_minus_ct;
-  return R;
-}
-
-static array<double, 3> Cross(const Eigen::Vector3d& u,
-                              const Eigen::Vector3d& v) {
-  return array<double, 3>{u[1] * v[2] - v[1] * u[2], v[0] * u[2] - u[0] * v[2],
-                          u[0] * v[1] - v[0] * u[1]};
+void geofik_set_joint_limits(const array<double, 7>& lower,
+                             const array<double, 7>& upper) {
+  for (int i = 0; i < 7; i++) {
+    q_low[i] = lower[i];
+    q_up[i] = upper[i];
+    q_mid[i] = 0.5 * (lower[i] + upper[i]);
+  }
 }
 
 static array<double, 3> Cross(const array<double, 3>& u,
                               const array<double, 3>& v) {
   return array<double, 3>{u[1] * v[2] - v[1] * u[2], v[0] * u[2] - u[0] * v[2],
                           u[0] * v[1] - v[0] * u[1]};
+}
+
+static array<double, 3> Cross(const array<double, 3>& u,
+                              const Eigen::Vector3d& v) {
+  return array<double, 3>{u[1] * v[2] - v[1] * u[2], v[0] * u[2] - u[0] * v[2],
+                          u[0] * v[1] - v[0] * u[1]};
+}
+
+static void Cross_(const array<double, 3>& u, const Eigen::Vector3d& v,
+                   array<double, 3>& w) {
+  w[0] = u[1] * v[2] - v[1] * u[2];
+  w[1] = v[0] * u[2] - u[0] * v[2];
+  w[2] = u[0] * v[1] - v[0] * u[1];
 }
 
 static void Cross_(const array<double, 3>& u, const array<double, 3>& v,
@@ -125,32 +155,12 @@ static void Cross_(const array<double, 3>& u, const array<double, 3>& v,
   w[2] = u[0] * v[1] - v[0] * u[1];
 }
 
-static double Dot(const Eigen::Vector3d& u, const Eigen::Vector3d& v) {
-  return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-}
-
 static double Dot(const array<double, 3>& u, const array<double, 3>& v) {
-  return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-}
-
-static double Dot(const array<double, 3>& u, const Eigen::Vector3d& v) {
   return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
 }
 
 static double Norm(const array<double, 3>& u) {
   return sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
-}
-
-static Eigen::Matrix<double, 3, 7> J_dir(const array<double, 3>& s2,
-                                         const array<double, 3>& s3,
-                                         const array<double, 3>& s4,
-                                         const array<double, 3>& s5,
-                                         const array<double, 3>& s6,
-                                         const array<double, 3>& s7) {
-  Eigen::Matrix<double, 3, 7> J;
-  J << 0, s2[0], s3[0], s4[0], s5[0], s6[0], s7[0], 0, s2[1], s3[1], s4[1],
-      s5[1], s6[1], s7[1], 1, s2[2], s3[2], s4[2], s5[2], s6[2], s7[2];
-  return J;
 }
 
 static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
@@ -222,11 +232,6 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
   }
 }
 
-static double signed_angle(const Eigen::Vector3d& v1, const Eigen::Vector3d& v2,
-                           const Eigen::Vector3d& s) {
-  return atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
-}
-
 static double signed_angle(const array<double, 3>& v1,
                            const array<double, 3>& v2,
                            const array<double, 3>& s) {
@@ -236,44 +241,80 @@ static double signed_angle(const array<double, 3>& v1,
   return atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
 }
 
-static double opposite_principal_angle(const double angle) {
-  return angle > 0.0 ? angle - PI : angle + PI;
-}
-
-static array<double, 3> q_from_flipped_shoulder(const array<double, 6>& q) {
-  return {opposite_principal_angle(q[0]), -q[1],
-          opposite_principal_angle(q[2])};
+static double swivel_error_if_close(const double theta_sin,
+                                    const double theta_cos,
+                                    const array<double, 3>& n1,
+                                    const array<double, 3>& n2,
+                                    const array<double, 3>& axis) {
+  // If phi is the measured swivel, dot(n1,n2) and
+  // dot(cross(n1,n2),axis) are a common positive scale times cos(phi)
+  // and sin(phi).  Rotate that pair by theta to test |theta-phi| against
+  // the acceptance band without normalizing or evaluating atan2.  The exact
+  // signed angle is only needed for the small fraction of accepted samples
+  // used by the interpolation step.
+  const double phi_cos_scaled = Dot(n1, n2);
+  const double phi_sin_scaled = Dot(Cross(n1, n2), axis);
+  const double error_sin_scaled =
+      theta_sin * phi_cos_scaled - theta_cos * phi_sin_scaled;
+  const double error_cos_scaled =
+      theta_cos * phi_cos_scaled + theta_sin * phi_sin_scaled;
+  if (error_cos_scaled <= 0.0 ||
+      fabs(error_sin_scaled) >= TAN_ERR_THRESH * error_cos_scaled)
+    return copysign(1e15, error_sin_scaled);
+  return atan2(error_sin_scaled, error_cos_scaled);
 }
 
 static void check_limits(array<double, 7>& q, int n) {
   for (int i = 0; i < n; i++) {
-    double centered = q[i] - q_mid[i];
-    if (centered > PI) {
-      centered = centered <= 3.0 * PI ? centered - 2.0 * PI
-                                      : atan2(sin(centered), cos(centered));
-    } else if (centered < -PI) {
-      centered = centered >= -3.0 * PI ? centered + 2.0 * PI
-                                       : atan2(sin(centered), cos(centered));
-    }
-    q[i] = q_mid[i] + centered;
-    if (q[i] < q_low[i] || q[i] > q_up[i]) q[i] = NAN;
+    q[i] = q_mid[i] + atan2(sin(q[i] - q_mid[i]), cos(q[i] - q_mid[i]));
+    if (q[i] < q_low[i])
+      q[i] = q[i] >= q_low[i] - JOINT_LIMIT_TOL ? q_low[i] : NAN;
+    else if (q[i] > q_up[i])
+      q[i] = q[i] <= q_up[i] + JOINT_LIMIT_TOL ? q_up[i] : NAN;
   }
 }
 
-// whole rotational part of J
-static array<double, 6> q_from_J(const Eigen::Matrix<double, 3, 7>& J) {
-  const int dof = 7;
-  array<double, dof - 1> q;
-  Eigen::Matrix<double, 3, 7> J_old = J0_S;  // [3,dof]
-  for (int i = 0; i < dof - 1; i++) {
-    Eigen::Vector3d s = J.col(i);
-    q[i] = signed_angle(J_old.col(i + 1), J.col(i + 1), s);
-    if (i == dof - 2) break;
-    Eigen::Matrix3d R_rot = R_axis_angle(s, q[i]);
-    J_old.block(0, i + 1, 3, dof - (i + 1)) =
-        R_rot * J_old.block(0, i + 1, 3, dof - (i + 1));
-  }
-  return q;
+// Recover the joint angles directly from the solved screw-axis directions.
+//
+// Algorithm 1 in the paper rotates all remaining home axes after recovering
+// each angle.  For the Franka's home-axis sequence
+//
+//   s1=z, s2=y, s3=z, s4=-y, s5=z, s6=-y, s7=-z,
+//
+// those propagated reference axes are already available from neighboring
+// solved axes: y, z, -s2, s3, s4, and -s5 respectively.  Using them directly
+// is algebraically identical, but removes the temporary Eigen Jacobian and 20
+// vector rotations from every geometric branch.
+static array<double, 6> q_from_axes(const array<double, 3>& s2,
+                                    const array<double, 3>& s3,
+                                    const array<double, 3>& s4,
+                                    const array<double, 3>& s5,
+                                    const array<double, 3>& s6,
+                                    const array<double, 3>& s7) {
+  constexpr array<double, 3> z = {0.0, 0.0, 1.0};
+  constexpr array<double, 3> y = {0.0, 1.0, 0.0};
+  const array<double, 3> minus_s2 = {-s2[0], -s2[1], -s2[2]};
+  const array<double, 3> minus_s5 = {-s5[0], -s5[1], -s5[2]};
+  return {signed_angle(y, s2, z),         signed_angle(z, s3, s2),
+          signed_angle(minus_s2, s4, s3), signed_angle(s3, s5, s4),
+          signed_angle(s4, s6, s5),       signed_angle(minus_s5, s7, s6)};
+}
+
+static array<double, 3> q_from_low_axes(const array<double, 3>& s2,
+                                        const array<double, 3>& s3,
+                                        const array<double, 3>& s4) {
+  constexpr array<double, 3> z = {0.0, 0.0, 1.0};
+  constexpr array<double, 3> y = {0.0, 1.0, 0.0};
+  const array<double, 3> minus_s2 = {-s2[0], -s2[1], -s2[2]};
+  return {signed_angle(y, s2, z), signed_angle(z, s3, s2),
+          signed_angle(minus_s2, s4, s3)};
+}
+
+static array<double, 3> q_from_flipped_shoulder_axes(
+    const array<double, 3>& s2, const array<double, 3>& s3,
+    const array<double, 3>& s4) {
+  const array<double, 3> flipped_s2 = {-s2[0], -s2[1], -s2[2]};
+  return q_from_low_axes(flipped_s2, s3, s4);
 }
 
 // whole Jacobian and q
@@ -282,27 +323,19 @@ array<double, 7> J_to_q(const array<array<double, 6>, 7>& J,
   // J is the transpose of the Jacobian
   // R is the rotation matrix of frame ee
   // ee must be a frame attached to the gripper: "E", "F" or "8".
-  Eigen::Matrix<double, 3, 7> Jrot;
-  Jrot << J[0][0], J[1][0], J[2][0], J[3][0], J[4][0], J[5][0], J[6][0],
-      J[0][1], J[1][1], J[2][1], J[3][1], J[4][1], J[5][1], J[6][1], J[0][2],
-      J[1][2], J[2][2], J[3][2], J[4][2], J[5][2], J[6][2];
-  const int dof = 7;
-  array<double, dof> q;
-  array<double, 3> i7, ie, s6, s7;
+  array<double, 7> q;
+  array<double, 3> i7, ie, s2, s3, s4, s5, s6, s7;
+  s2 = {J[1][0], J[1][1], J[1][2]};
+  s3 = {J[2][0], J[2][1], J[2][2]};
+  s4 = {J[3][0], J[3][1], J[3][2]};
+  s5 = {J[4][0], J[4][1], J[4][2]};
   s6 = {J[5][0], J[5][1], J[5][2]};
   s7 = {J[6][0], J[6][1], J[6][2]};
   Cross_(s6, s7, i7);
   ie = {R[0][0], R[1][0], R[2][0]};
-  q[6] = signed_angle(i7, ie, s7) + (ee == 'E' ? -PI / 4 : 0);
-  Eigen::Matrix<double, 3, 7> J_old = J0_S;  // [3,dof]
-  for (int i = 0; i < dof - 1; i++) {
-    Eigen::Vector3d s = Jrot.col(i);
-    q[i] = signed_angle(J_old.col(i + 1), Jrot.col(i + 1), s);
-    if (i == dof - 2) break;
-    Eigen::Matrix3d R_rot = R_axis_angle(s, q[i]);
-    J_old.block(0, i + 1, 3, dof - (i + 1)) =
-        R_rot * J_old.block(0, i + 1, 3, dof - (i + 1));
-  }
+  q[6] = signed_angle(i7, ie, s7) + (ee == 'E' ? PI / 4 : 0);
+  const array<double, 6> lower = q_from_axes(s2, s3, s4, s5, s6, s7);
+  std::copy(lower.begin(), lower.end(), q.begin());
   return q;
 }
 
@@ -314,21 +347,11 @@ static void column_1s_times_vec(const array<double, 9>& R,
   res[2] = R[6] * v[0] + R[7] * v[1] + R[8] * v[2];
 }
 
-static void wrist_axes_from_q7(const array<double, 3>& i_E_O,
-                               const array<double, 3>& j_E_O, const double q7,
-                               array<double, 3>& i_6_O, array<double, 3>& s6) {
-  const double delta = PI / 4.0 - q7;
-  const double c = cos(delta);
-  const double s = sin(delta);
-  for (int component = 0; component < 3; ++component) {
-    i_6_O[component] = c * i_E_O[component] + s * j_E_O[component];
-    s6[component] = c * j_E_O[component] - s * i_E_O[component];
-  }
-}
-
-static void rotate_by_sin_cos(const array<double, 3>& s, const double st,
-                              const double ct, const array<double, 3>& v,
-                              array<double, 3>& res) {
+static void rotate_by_axis_angle(const array<double, 3>& s, const double theta,
+                                 const array<double, 3>& v,
+                                 array<double, 3>& res) {
+  const double ct = cos(theta);
+  const double st = sin(theta);
   const double dot = Dot(s, v);
   const double one_minus_ct_dot = (1.0 - ct) * dot;
   res = {
@@ -337,26 +360,34 @@ static void rotate_by_sin_cos(const array<double, 3>& s, const double st,
       ct * v[2] + st * (s[0] * v[1] - s[1] * v[0]) + one_minus_ct_dot * s[2]};
 }
 
-static void rotate_by_beta1_scaled(const array<double, 3>& s,
-                                   const array<double, 3>& v,
-                                   array<double, 3>& res) {
-  const double dot = Dot(s, v);
-  const double one_minus_ct_dot = (1.0 - cos_beta1) * dot;
-  res = {(cos_beta1 * v[0] + sin_beta1 * (s[1] * v[2] - s[2] * v[1]) +
-          one_minus_ct_dot * s[0]) *
-             inv_b1,
-         (cos_beta1 * v[1] + sin_beta1 * (s[2] * v[0] - s[0] * v[2]) +
-          one_minus_ct_dot * s[1]) *
-             inv_b1,
-         (cos_beta1 * v[2] + sin_beta1 * (s[0] * v[1] - s[1] * v[0]) +
-          one_minus_ct_dot * s[2]) *
-             inv_b1};
+// Rodrigues' formula for the common "rotate one vector" case. Building a full
+// 3x3 matrix in thread-local storage and multiplying it by one vector costs far
+// more, especially in the sampled swivel solver where this runs hundreds of
+// times.
+static Eigen::Vector3d rotate_by_axis_angle(const array<double, 3>& axis,
+                                            const double theta,
+                                            const Eigen::Vector3d& v) {
+  const double ct = cos(theta);
+  const double st = sin(theta);
+  const double dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+  return Eigen::Vector3d{ct * v[0] + st * (axis[1] * v[2] - axis[2] * v[1]) +
+                             (1 - ct) * dot * axis[0],
+                         ct * v[1] + st * (axis[2] * v[0] - axis[0] * v[2]) +
+                             (1 - ct) * dot * axis[1],
+                         ct * v[2] + st * (axis[0] * v[1] - axis[1] * v[0]) +
+                             (1 - ct) * dot * axis[2]};
 }
 
-static void rotate_by_axis_angle(const array<double, 3>& s, const double theta,
-                                 const array<double, 3>& v,
-                                 array<double, 3>& res) {
-  rotate_by_sin_cos(s, sin(theta), cos(theta), v, res);
+static Eigen::Vector3d rotate_by_axis_angle(const array<double, 3>& axis,
+                                            const double ct, const double st,
+                                            const Eigen::Vector3d& v) {
+  const double dot = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+  return Eigen::Vector3d{ct * v[0] + st * (axis[1] * v[2] - axis[2] * v[1]) +
+                             (1 - ct) * dot * axis[0],
+                         ct * v[1] + st * (axis[2] * v[0] - axis[0] * v[2]) +
+                             (1 - ct) * dot * axis[1],
+                         ct * v[2] + st * (axis[0] * v[1] - axis[1] * v[0]) +
+                             (1 - ct) * dot * axis[2]};
 }
 
 static Eigen::Matrix4d T_rpy(const double r, const double p, const double y,
@@ -423,7 +454,7 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const char ee) {
   get_frame_transforms(Ti, q);
   Eigen::Matrix4d T = Ti[0];  // T01
   J6d.col(0) << 0, 0, 1, 0, 0, 0;
-  for (int i = 1; i < een; i++) {
+  for (unsigned int i = 1; i < een; i++) {
     T = T * Ti[i];  // T0{i+1} = T0{i}*T{i}{i+1}
     if (i < 7) {
       s = T.block<3, 1>(0, 2);
@@ -434,7 +465,7 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const char ee) {
   }
   J6d = Adj_trans(-T(0, 3), -T(1, 3), -T(2, 3)) * J6d;
   array<array<double, 6>, 7> Jarr;
-  for (int i = 0; i < cols; i++)
+  for (unsigned int i = 0; i < cols; i++)
     Jarr[i] = {J6d(0, i), J6d(1, i), J6d(2, i),
                J6d(3, i), J6d(4, i), J6d(5, i)};
   for (int i = cols; i < 7; i++) Jarr[i] = {0, 0, 0, 0, 0, 0};
@@ -469,6 +500,10 @@ static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
 }
 
 static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
+  // The adjacent transforms consist only of z joint rotations and fixed +/-pi/2
+  // x rotations. Propagating the three rotation columns directly avoids
+  // creating nine 4x4 matrices and performing seven general homogeneous
+  // multiplications.
   Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
   Eigen::Vector3d position(0.0, 0.0, d1);
   post_rotate_z(rotation, q[0]);
@@ -508,7 +543,7 @@ Eigen::Matrix4d franka_fk(const array<double, 7>& q, const char ee) {
   array<Eigen::Matrix4d, 9> Ti;
   get_frame_transforms(Ti, q);
   Eigen::Matrix4d TOee = Ti[0];
-  for (int i = 1; i < een; i++) TOee = TOee * Ti[i];
+  for (unsigned int i = 1; i < een; i++) TOee = TOee * Ti[i];
   return TOee;
 }
 
@@ -536,12 +571,11 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   // OUTPUT: number of solutions found.
   // ri = r_iS_O, i = 1,2,3,4,5,6,7
   // si = s_i_O
-  array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
-  array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
+  Eigen::Vector3d i_E_O(ROE[0], ROE[3], ROE[6]);
   array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
-  array<double, 3> i_6_O;
+  Eigen::Vector3d i_6_O = rotate_by_axis_angle(k_E_O, -(q7 - PI / 4), i_E_O);
   array<double, 3> s6;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
+  Cross_(k_E_O, i_6_O, s6);
   array<double, 3> r6 = {r[0] - dE * k_E_O[0] - a7 * i_6_O[0],
                          r[1] - dE * k_E_O[1] - a7 * i_6_O[1],
                          r[2] - d1 - dE * k_E_O[2] - a7 * i_6_O[2]};
@@ -549,13 +583,11 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
     geofik_log() << "ERROR: unable to assembly kinematic chain";
-    for (int i = 0; i < 8; ++i) {
-      fill(qsols[i].begin(), qsols[i].end(), NAN);
-    }
+    for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
   }
-  double actmp = acos(tmp);
-  double alpha2 = beta2 + actmp;
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O;
   Cross_(k_C_O, s6, i_C_O);
@@ -572,29 +604,35 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
-    sa2 = sin(alpha2);
-    ca2 = cos(alpha2);
+    // Upstream advanced alpha2 to the second elbow
+    // assembly at the *end* of the loop body, where the `continue` below skips
+    // past it -- so a first branch that bailed left the second iteration
+    // re-solving the identical branch instead of the elbow flip. Selecting from
+    // the index makes the two iterations independent.
+    const double branch_sin_actmp = i == 0 ? sin_actmp : -sin_actmp;
+    sa2 = sin_beta2 * cos_actmp + cos_beta2 * branch_sin_actmp;
+    ca2 = cos_beta2 * cos_actmp - sin_beta2 * branch_sin_actmp;
     tmp = -rz * ca2 / (ry * sa2);
     if (!clamp_trig_roundoff(tmp)) continue;
-    tmp = asin(tmp);
-    v[0] = -sa2 * cos(tmp);
-    v[1] = -sa2 * sin(tmp);
+    const double sin_gamma = tmp;
+    const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+    v[0] = -sa2 * cos_gamma;
+    v[1] = -sa2 * sin_gamma;
     v[2] = -ca2;
     s5s[n_sols] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
                    i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
                    i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-    tmp = 2 * sa2 * cos(tmp);
+    tmp = 2 * sa2 * cos_gamma;
     // s5[n_sols+1] = s5s[n_sols] + (2*sa2*cos(tmp)*i_C_O);
     s5s[n_sols + 1] = {s5s[n_sols][0] + tmp * i_C_O[0],
                        s5s[n_sols][1] + tmp * i_C_O[1],
                        s5s[n_sols][2] + tmp * i_C_O[2]};
     n_sols += 2;
-    alpha2 = beta2 - actmp;
   }
   array<double, 6> sol1;
   array<double, 3> sol2;
   array<double, 3> s4, r4, s3, s2, s5;
-  for (int i = 0; i < n_sols; i++) {
+  for (unsigned int i = 0; i < n_sols; i++) {
     s5 = s5s[i];
     Cross_(s5, r6, s4);
     tmp = Norm(s4);
@@ -602,16 +640,17 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     Cross_(s5, s4, r4);
     r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
           r6[2] - d5 * s5[2] + a5 * r4[2]};
-    rotate_by_beta1_scaled(s4, r4, s3);
+    rotate_by_axis_angle(s4, beta1, r4, s3);
+    tmp = Norm(s3);
+    s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
-    if (tmp > SING_TOL * SING_TOL) {
+    if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
       s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
     } else {
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     }
-    Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
-    sol1 = q_from_J(tmp_J);
-    sol2 = q_from_flipped_shoulder(sol1);
+    sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
+    sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
     qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
     check_limits(qsols[2 * i], 7);
     qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
@@ -734,16 +773,17 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       Cross_(s5, s4, r4);
       r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
             r6[2] - d5 * s5[2] + a5 * r4[2]};
-      rotate_by_beta1_scaled(s4, r4, s3);
+      rotate_by_axis_angle(s4, beta1, r4, s3);
+      tmp = Norm(s3);
+      s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
-      if (tmp > SING_TOL * SING_TOL)
+      if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
-      Eigen::Matrix<double, 3, 7> tmp_J =
-          J_dir(s2, s3, s4, s5, s6, array<double, 3>{ROE[2], ROE[5], ROE[8]});
-      sol1 = q_from_J(tmp_J);
-      sol2 = q_from_flipped_shoulder(sol1);
+      sol1 = q_from_axes(s2, s3, s4, s5, s6,
+                         array<double, 3>{ROE[2], ROE[5], ROE[8]});
+      sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
       check_limits(qsols[2 * ind], 7);
@@ -828,13 +868,15 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       r_O4Q_Q = {r_O6pQ_Q[0] + a5 * i_4_Q[0], r_O6pQ_Q[1] + a5 * i_4_Q[1],
                  r_O6pQ_Q[2] + a5 * i_4_Q[2]};
       Cross_(r_O6pQ_Q, k, s6_Q);
+      s6_Q = {s6_Q[0] / a7, s6_Q[1] / a7, s6_Q[2] / a7};
       r_O6_Q = {r_O6pQ_Q[0], r_O6pQ_Q[1], r_O6pQ_Q[2] - sgn * d5};
       Cross_(i_4_Q, s5_Q, s4_Q);
       tmp_v = {r_O4Q_Q[0] - r_SQ_Q[0], r_O4Q_Q[1] - r_SQ_Q[1],
                r_O4Q_Q[2] - r_SQ_Q[2]};
-      rotate_by_beta1_scaled(s4_Q, tmp_v, s3_Q);
-      partial_J_Q << s3_Q[0], s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1], s4_Q[1],
-          s5_Q[1], s6_Q[1], s3_Q[2], s4_Q[2], s5_Q[2], s6_Q[2];
+      rotate_by_axis_angle(s4_Q, beta1, tmp_v, s3_Q);
+      tmp = Norm(s3_Q);
+      partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
+          s4_Q[1], s5_Q[1], s6_Q[1], s3_Q[2] / tmp, s4_Q[2], s5_Q[2], s6_Q[2];
       partial_J_O = ROQ * partial_J_Q;
       s3 = {partial_J_O(0, 0), partial_J_O(1, 0), partial_J_O(2, 0)};
       s4 = {partial_J_O(0, 1), partial_J_O(1, 1), partial_J_O(2, 1)};
@@ -842,13 +884,12 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       s6 = {partial_J_O(0, 3), partial_J_O(1, 3), partial_J_O(2, 3)};
       q7 = atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
-      if (tmp > SING_TOL * SING_TOL)
+      if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
-      Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
-      sol1 = q_from_J(tmp_J);
-      sol2 = q_from_flipped_shoulder(sol1);
+      sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
+      sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
       check_limits(qsols[2 * ind], 7);
@@ -889,7 +930,8 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
     return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
-  if (sin(q6) * sin(q6) < SING_TOL * SING_TOL)  // PARALLEL CASE:
+  if (sin(q6) * sin(q6) <
+      WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL)  // PARALLEL CASE:
     return franka_ik_q6_parallel(r_ES_O, ROE, cos(q6) >= 0 ? 1 : -1, qsols,
                                  q1_sing);
 
@@ -936,7 +978,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   double q7s[4];
   double d, u1, u2;
   unsigned int n_sols = 0;
-  for (int i = 0; i < n_gamma_sols; i++) {
+  for (unsigned int i = 0; i < n_gamma_sols; i++) {
     d = lP * cos(gamma2s[i]);
     tmp = (d + Cz * cg1) / (sqrt(Cx * Cx * sg1 * sg1 + Cy * Cy * sg1 * sg1));
     // cout << "tmp at cone: " << tmp;
@@ -969,7 +1011,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   array<double, 6> sol1;
   array<double, 3> sol2;
   unsigned int assembled_sols = 0;
-  for (int i = 0; i < n_sols; i++) {
+  for (unsigned int i = 0; i < n_sols; i++) {
     r6 = {r_PS_O[0] - lC * s5s[i][0], r_PS_O[1] - lC * s5s[i][1],
           r_PS_O[2] - lC * s5s[i][2]};
     tmp_v = {r_O7S_O[0] - r6[0], r_O7S_O[1] - r6[1], r_O7S_O[2] - r6[2]};
@@ -984,16 +1026,18 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
           r6[1] - d5 * s5s[i][1] + a5 * tmp_v[1],
           r6[2] - d5 * s5s[i][2] + a5 * tmp_v[2]};
     tmp = Norm(r4);
+    // r4 is the shoulder-to-joint-4 vector and must have the fixed upper-arm
+    // length. Cone roots that violate this invariant are algebraic artifacts.
     if (fabs(tmp - b1) > SING_TOL) continue;
-    rotate_by_beta1_scaled(s4, r4, s3);
+    rotate_by_axis_angle(s4, beta1, r4, s3);
+    s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
-    if (tmp > SING_TOL * SING_TOL)
+    if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
       s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
     else
       s2 = {sin(q1_sing), cos(q1_sing), 0};
-    Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5s[i], s6, s7);
-    sol1 = q_from_J(tmp_J);
-    sol2 = q_from_flipped_shoulder(sol1);
+    sol1 = q_from_axes(s2, s3, s4, s5s[i], s6, s7);
+    sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
     qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                  sol1[4], sol1[5], q7s[i]};
     check_limits(qsols[2 * assembled_sols], 7);
@@ -1015,37 +1059,40 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 
 // FUNCTIONS FOR SWIVEL ANGLE
 
-static array<double, 2> theta_err_from_q7_explore_around_sing(
-    double& q7m, const double theta, const array<double, 3>& i_E_O,
-    const array<double, 3>& j_E_O, array<double, 3>& i_6_O,
-    const array<double, 3>& n1_O, const array<double, 3>& r_O7S_O,
-    const array<double, 3>& u_O7S_O, const double q7step,
-    const unsigned int n_fine) {
+struct SwivelSample {
+  array<double, 2> signed_errors;
+  array<double, 2> q7s;
+};
+
+static SwivelSample theta_err_from_q7_explore_around_sing(
+    const double q7m, const double theta_sin, const double theta_cos,
+    const Eigen::Vector3d& i_E_O, const array<double, 3>& k_E_O,
+    Eigen::Vector3d& i_6_O, const array<double, 3>& n1_O,
+    const array<double, 3>& r_O7S_O, const array<double, 3>& u_O7S_O,
+    const double q7step, const unsigned int n_fine) {
   array<double, 3> s6, r6, k_C_O, i_C_O, j_C_O, s4, r4, n2_O, v;
   array<double, 2> errs;
+  array<double, 2> signed_errs;
   array<array<double, 3>, 2> s5s;
-  double l, tmp, actmp, alpha2, ry, rz, sa2, ca2;
-  double best_q7 = q7m;
+  double l, tmp, ry, rz, sa2, ca2;
+  array<double, 2> best_q7s = {q7m, q7m};
   array<double, 2> min_errs = {1e15, 1e15};
-  double min_err = 1e15;
+  array<double, 2> min_signed_errs = {1e15, 1e15};
   double q7up = q7m + q7step / 2;
   double q7j = q7m - q7step / 2;
   while (q7j < q7up) {
-    wrist_axes_from_q7(i_E_O, j_E_O, q7j, i_6_O, s6);
+    i_6_O = rotate_by_axis_angle(k_E_O, -(q7j - PI / 4), i_E_O);
+    Cross_(k_E_O, i_6_O, s6);
     r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
           r_O7S_O[2] - a7 * i_6_O[2]};
     l = Norm(r6);
     tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-    if (tmp > 1) {
-      if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-        tmp = 1;
-      else {
-        q7j += q7step / (2 * n_fine);
-        continue;
-      }
+    if (!clamp_trig_roundoff(tmp)) {
+      q7j += q7step / (2 * n_fine);
+      continue;
     }
-    actmp = acos(tmp);
-    alpha2 = beta2 + actmp;
+    const double cos_actmp = tmp;
+    const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
     k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
     i_C_O = Cross(k_C_O, s6);
     tmp = Norm(i_C_O);
@@ -1053,19 +1100,20 @@ static array<double, 2> theta_err_from_q7_explore_around_sing(
     Cross_(k_C_O, i_C_O, j_C_O);
     ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
     rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
-    sa2 = sin(alpha2);
-    ca2 = cos(alpha2);
+    sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+    ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
     tmp = -rz * ca2 / (ry * sa2);
-    if (tmp * tmp > 1) {
+    if (!clamp_trig_roundoff(tmp)) {
       q7j += q7step / (2 * n_fine);
       continue;
     }
-    tmp = asin(tmp);
-    v = {-sa2 * cos(tmp), -sa2 * sin(tmp), -ca2};
+    const double sin_gamma = tmp;
+    const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+    v = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
     s5s[0] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
               i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
               i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-    tmp = 2 * sa2 * cos(tmp);
+    tmp = 2 * sa2 * cos_gamma;
     s5s[1] = {s5s[0][0] + tmp * i_C_O[0], s5s[0][1] + tmp * i_C_O[1],
               s5s[0][2] + tmp * i_C_O[2]};
     for (int i = 0; i < 2; i++) {
@@ -1079,50 +1127,52 @@ static array<double, 2> theta_err_from_q7_explore_around_sing(
       Cross_(r_O7S_O, r4, n2_O);
       tmp = Dot(n2_O, s4);
       if (tmp < 0) n2_O = {-n2_O[0], -n2_O[1], -n2_O[2]};
-      errs[i] = acos(cos(theta - signed_angle(n1_O, n2_O, u_O7S_O)));
-      errs[i] *= errs[i];
+      // No longer squared, see theta_err_from_q7.
+      signed_errs[i] =
+          swivel_error_if_close(theta_sin, theta_cos, n1_O, n2_O, u_O7S_O);
+      errs[i] = fabs(signed_errs[i]);
     }
-    if (errs[0] < min_err || errs[1] < min_err) {
-      best_q7 = q7j;
-      min_errs[0] = errs[0];
-      min_errs[1] = errs[1];
-      min_err = (errs[0] < errs[1]) ? errs[0] : errs[1];
+    for (int i = 0; i < 2; ++i) {
+      if (errs[i] < min_errs[i]) {
+        best_q7s[i] = q7j;
+        min_errs[i] = errs[i];
+        min_signed_errs[i] = signed_errs[i];
+      }
     }
     q7j += q7step / (2 * n_fine);
   }
-  q7m = best_q7;
-  return min_errs;
+  return SwivelSample{min_signed_errs, best_q7s};
 }
 
-static array<double, 2> theta_err_from_q7(
-    double& q7, const double theta, const array<double, 3>& i_E_O,
-    const array<double, 3>& j_E_O, array<double, 3>& i_6_O,
-    const array<double, 3>& n1_O, const array<double, 3>& r_O7S_O,
-    const array<double, 3>& u_O7S_O, const double q7step,
-    const unsigned int n_fine) {
+static SwivelSample theta_err_from_q7(
+    const double q7, const double theta_sin, const double theta_cos,
+    const Eigen::Vector3d& i_E_O, const array<double, 3>& k_E_O,
+    Eigen::Vector3d& i_6_O, const array<double, 3>& n1_O,
+    const array<double, 3>& r_O7S_O, const array<double, 3>& u_O7S_O,
+    const double q7step, const unsigned int n_fine,
+    const bool i_6_precomputed = false) {
   // Calculates the error in swivel angle given the necessary geometry, q7, and
   // the desired swivel angle theta NOTATION: u_O7S_O = r_O7S_O/norm(r_O7S_O),
   // precalculated to improve speed
-  array<double, 2> errs;
+  array<double, 2> signed_errs;
+  if (!i_6_precomputed)
+    i_6_O = rotate_by_axis_angle(k_E_O, -(q7 - PI / 4), i_E_O);
   array<double, 3> s6;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
+  Cross_(k_E_O, i_6_O, s6);
   // r6 = r_O7S_O - a7 * i_6_O
   array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
                          r_O7S_O[2] - a7 * i_6_O[2]};
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   // cout << "\ttmp at triangle condition = " << tmp << endl;
-  if (tmp > 1) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1;
-    else
-      return array<double, 2>{1e10, 1e10};
-  } else if (tmp > 0.9 && n_fine > 0) {
+  if (!clamp_trig_roundoff(tmp)) return SwivelSample{{1e10, 1e10}, {q7, q7}};
+  if (tmp > 0.9 && n_fine > 0) {
     return theta_err_from_q7_explore_around_sing(
-        q7, theta, i_E_O, j_E_O, i_6_O, n1_O, r_O7S_O, u_O7S_O, q7step, n_fine);
+        q7, theta_sin, theta_cos, i_E_O, k_E_O, i_6_O, n1_O, r_O7S_O, u_O7S_O,
+        q7step, n_fine);
   }
-  double actmp = acos(tmp);
-  double alpha2 = beta2 + actmp;
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O = Cross(k_C_O, s6);
   tmp = Norm(i_C_O);
@@ -1131,12 +1181,11 @@ static array<double, 2> theta_err_from_q7(
   Cross_(k_C_O, i_C_O, j_C_O);
   double ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
   double rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
-  double sa2, ca2;
-  sa2 = sin(alpha2);
-  ca2 = cos(alpha2);
+  const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+  const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
   tmp = -rz * ca2 / (ry * sa2);
   // cout << "\ttmp at cone condition: " << tmp << endl;
-  if (tmp * tmp > 1) {
+  if (!clamp_trig_roundoff(tmp)) {
     if (tmp * tmp < 1.2 && n_fine > 0) {
       // cout << "\texploring around current value of q7" << endl;
       //  errs = theta_err_from_q7_explore_around_sing(q7, theta, i_E_O, k_E_O,
@@ -1144,11 +1193,11 @@ static array<double, 2> theta_err_from_q7(
       // cout << "\tbest q7 found: " << q7 * 180 / PI << " with errs: " <<
       // errs[0] << ", " << errs[1] << endl;
       //  return errs;
-      return theta_err_from_q7_explore_around_sing(q7, theta, i_E_O, j_E_O,
-                                                   i_6_O, n1_O, r_O7S_O,
-                                                   u_O7S_O, q7step, n_fine);
+      return theta_err_from_q7_explore_around_sing(
+          q7, theta_sin, theta_cos, i_E_O, k_E_O, i_6_O, n1_O, r_O7S_O, u_O7S_O,
+          q7step, n_fine);
     } else
-      return array<double, 2>{1e15, 1e15};
+      return SwivelSample{{1e15, 1e15}, {q7, q7}};
   }
   if (tmp * tmp > 0.8 && n_fine > 0) {
     // cout << "\texploring around current value of q7" << endl;
@@ -1158,15 +1207,17 @@ static array<double, 2> theta_err_from_q7(
     // << ", " << errs[1] <<endl;
     //  return errs;
     return theta_err_from_q7_explore_around_sing(
-        q7, theta, i_E_O, j_E_O, i_6_O, n1_O, r_O7S_O, u_O7S_O, q7step, n_fine);
+        q7, theta_sin, theta_cos, i_E_O, k_E_O, i_6_O, n1_O, r_O7S_O, u_O7S_O,
+        q7step, n_fine);
   }
-  tmp = asin(tmp);
-  double v[3] = {-sa2 * cos(tmp), -sa2 * sin(tmp), -ca2};
+  const double sin_gamma = tmp;
+  const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+  double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
   array<array<double, 3>, 2> s5s;
   s5s[0] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
             i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
             i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-  tmp = 2 * sa2 * cos(tmp);
+  tmp = 2 * sa2 * cos_gamma;
   s5s[1] = {s5s[0][0] + tmp * i_C_O[0], s5s[0][1] + tmp * i_C_O[1],
             s5s[0][2] + tmp * i_C_O[2]};
   array<double, 3> s4, r4, n2_O;
@@ -1181,33 +1232,42 @@ static array<double, 2> theta_err_from_q7(
     Cross_(r_O7S_O, r4, n2_O);
     tmp = Dot(n2_O, s4);
     if (tmp < 0) n2_O = {-n2_O[0], -n2_O[1], -n2_O[2]};
-    errs[i] = acos(cos(theta - signed_angle(n1_O, n2_O, u_O7S_O)));
-    errs[i] *= errs[i];
+    // Upstream squared this. The refinement in
+    // franka_ik_swivel locates the minimum by intersecting the secant lines
+    // through the two samples on each side, which is exact for the V-shaped
+    // |error| profile and degenerates to "midpoint of the two central samples"
+    // for a squared one -- algebraically independent of the error values, so
+    // the refinement bought nothing. Leaving it unsquared makes that
+    // interpolation do its job. ERR_THRESH is expressed as an angle to match.
+    // See README.md.
+    signed_errs[i] =
+        swivel_error_if_close(theta_sin, theta_cos, n1_O, n2_O, u_O7S_O);
   }
-  return errs;
+  return SwivelSample{signed_errs, {q7, q7}};
 }
 
-static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
-                                 const array<double, 3>& j_E_O,
+static void franka_ik_q7_one_sol(const double q7, const Eigen::Vector3d& i_E_O,
                                  const array<double, 3>& k_E_O,
-                                 array<double, 3>& i_6_O,
+                                 Eigen::Vector3d& i_6_O,
                                  const array<double, 3>& r_O7S_O,
                                  const unsigned int branch,
                                  array<array<double, 7>, 8>& qsols,
                                  unsigned int ind, const double q1_sing) {
   // returns the two solution related to one single branch of the IK with q7 as
   // free variable. The results are stored in qsols[s*ind] and qsols[2*ind+1]
-  array<double, 3> s6;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
+  i_6_O = rotate_by_axis_angle(k_E_O, -(q7 - PI / 4), i_E_O);
+  array<double, 3> s6 = Cross(k_E_O, i_6_O);
   array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
                          r_O7S_O[2] - a7 * i_6_O[2]};
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  // The exception tmp*tmp>1 was already handled when Errs was generated
-  // cout << "FINAL tmp triangle: " << tmp << endl;
-  if (tmp > 1) tmp = 1;
-  double actmp = acos(tmp);
-  double alpha2 = beta2 + actmp;
+  if (!clamp_trig_roundoff(tmp)) {
+    fill(qsols[2 * ind].begin(), qsols[2 * ind].end(), NAN);
+    fill(qsols[2 * ind + 1].begin(), qsols[2 * ind + 1].end(), NAN);
+    return;
+  }
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O = Cross(k_C_O, s6);
   tmp = Norm(i_C_O);
@@ -1215,23 +1275,23 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
   array<double, 3> j_C_O = Cross(k_C_O, i_C_O);
   double ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
   double rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
-  array<array<double, 3>, 4> s5s;
-  double sa2, ca2;
-  sa2 = sin(alpha2);
-  ca2 = cos(alpha2);
+  const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+  const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
   tmp = -rz * ca2 / (ry * sa2);
-  // The exception tmp*tmp>1 was already handled when Errs was generated
-  // cout << "FINAL tmp cone: " << tmp << endl;
-  // cout << "cone variables: rz = " << rz << ", ry = " << ry << ", ca2 = " <<
-  // ca2 << ", sa2 = " << sa2 << "" << endl;
-  tmp = asin(tmp);
-  double v[3] = {-sa2 * cos(tmp), -sa2 * sin(tmp), -ca2};
+  if (!clamp_trig_roundoff(tmp)) {
+    fill(qsols[2 * ind].begin(), qsols[2 * ind].end(), NAN);
+    fill(qsols[2 * ind + 1].begin(), qsols[2 * ind + 1].end(), NAN);
+    return;
+  }
+  const double sin_gamma = tmp;
+  const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+  double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
   array<double, 3> s5;
   s5 = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
         i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
         i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
   if (branch == 1) {
-    tmp = 2 * sa2 * cos(tmp);
+    tmp = 2 * sa2 * cos_gamma;
     s5 = {s5[0] + tmp * i_C_O[0], s5[1] + tmp * i_C_O[1],
           s5[2] + tmp * i_C_O[2]};
   }
@@ -1244,21 +1304,130 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
   r4 = Cross(s5, s4);
   r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
         r6[2] - d5 * s5[2] + a5 * r4[2]};
-  rotate_by_beta1_scaled(s4, r4, s3);
+  rotate_by_axis_angle(s4, beta1, r4, s3);
+  tmp = Norm(s3);
+  s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
   tmp = s3[1] * s3[1] + s3[0] * s3[0];
-  if (tmp > SING_TOL * SING_TOL)
+  if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
   else
     s2 = {sin(q1_sing), cos(q1_sing), 0};
-  Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
-  sol1 = q_from_J(tmp_J);
-  sol2 = q_from_flipped_shoulder(sol1);
+  sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
+  sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
   qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
   check_limits(qsols[2 * ind], 7);
   qsols[2 * ind + 1] = {sol2[0],           sol2[1],           sol2[2],
                         qsols[2 * ind][3], qsols[2 * ind][4], qsols[2 * ind][5],
                         qsols[2 * ind][6]};
   check_limits(qsols[2 * ind + 1], 3);
+}
+
+static double interpolate_swivel_q7(
+    const unsigned int minimum, const unsigned int branch,
+    const unsigned int n_points,
+    const array<array<double, 2>, MAX_N_POINTS>& signed_errors,
+    const array<array<double, 2>, MAX_N_POINTS>& q7s) {
+  double q7_opt = q7s[minimum][branch];
+
+  // A sign change brackets the requested swivel angle directly. Unlike the
+  // old four-point V interpolation, this also works next to a sweep boundary
+  // and when the samples two cells away did not pass the coarse error gate.
+  if (n_points > 1) {
+    unsigned int left;
+    unsigned int right;
+    if (minimum == 0) {
+      left = 0;
+      right = 1;
+    } else if (minimum + 1 == n_points) {
+      left = minimum - 1;
+      right = minimum;
+    } else if (fabs(signed_errors[minimum + 1][branch]) <
+               fabs(signed_errors[minimum - 1][branch])) {
+      left = minimum;
+      right = minimum + 1;
+    } else {
+      left = minimum - 1;
+      right = minimum;
+    }
+
+    const double x1 = q7s[left][branch];
+    const double x2 = q7s[right][branch];
+    const double signed1 = signed_errors[left][branch];
+    const double signed2 = signed_errors[right][branch];
+    if (fabs(signed1) < ERR_THRESH && fabs(signed2) < ERR_THRESH && x1 < x2 &&
+        ((signed1 <= 0.0 && signed2 >= 0.0) ||
+         (signed1 >= 0.0 && signed2 <= 0.0)) &&
+        signed1 != signed2) {
+      const double candidate = x1 - signed1 * (x2 - x1) / (signed2 - signed1);
+      if (candidate >= x1 && candidate <= x2) return candidate;
+    }
+  }
+
+  // If the signed coordinate is discontinuous here, retain GeoFIK's original
+  // minimum-of-|error| refinement, generalized to the actual (possibly moved)
+  // near-singularity sample positions rather than an assumed uniform grid.
+  if (minimum > 1 && minimum < n_points - 2 &&
+      fabs(signed_errors[minimum - 2][branch]) < ERR_THRESH &&
+      fabs(signed_errors[minimum + 2][branch]) < ERR_THRESH) {
+    const unsigned int first = fabs(signed_errors[minimum + 1][branch]) <
+                                       fabs(signed_errors[minimum - 1][branch])
+                                   ? minimum - 1
+                                   : minimum - 2;
+    const double e0 = fabs(signed_errors[first][branch]);
+    const double e1 = fabs(signed_errors[first + 1][branch]);
+    const double e2 = fabs(signed_errors[first + 2][branch]);
+    const double e3 = fabs(signed_errors[first + 3][branch]);
+    const double x0 = q7s[first][branch];
+    const double x1 = q7s[first + 1][branch];
+    const double x2 = q7s[first + 2][branch];
+    const double x3 = q7s[first + 3][branch];
+    if (x0 < x1 && x1 < x2 && x2 < x3) {
+      const double left_slope = (e1 - e0) / (x1 - x0);
+      const double right_slope = (e3 - e2) / (x3 - x2);
+      const double slope_difference = left_slope - right_slope;
+      if (slope_difference != 0.0) {
+        const double candidate =
+            (e2 - e1 + left_slope * x1 - right_slope * x2) / slope_difference;
+        if (candidate > x1 && candidate < x2) q7_opt = candidate;
+      }
+    }
+  }
+  return q7_opt;
+}
+
+struct SwivelMinima {
+  array<array<unsigned int, 2>, 4> values;
+  unsigned int count = 0;
+};
+
+static SwivelMinima find_swivel_minima(
+    const array<array<double, 2>, MAX_N_POINTS>& signed_errors,
+    const unsigned int n_points) {
+  SwivelMinima result;
+  // Process branch 0 before branch 1 to preserve GeoFIK's public solution
+  // order.
+  for (unsigned int branch = 0; branch < 2; ++branch) {
+    bool in_run = false;
+    unsigned int minimum = 0;
+    for (unsigned int i = 0; i < n_points; ++i) {
+      if (fabs(signed_errors[i][branch]) < ERR_THRESH) {
+        if (!in_run) {
+          minimum = i;
+          in_run = true;
+        } else if (fabs(signed_errors[i][branch]) <
+                   fabs(signed_errors[minimum][branch])) {
+          minimum = i;
+        }
+      } else if (in_run) {
+        if (result.count < result.values.size())
+          result.values[result.count++] = {minimum, branch};
+        in_run = false;
+      }
+    }
+    if (in_run && result.count < result.values.size())
+      result.values[result.count++] = {minimum, branch};
+  }
+  return result;
 }
 
 unsigned int franka_ik_swivel(const array<double, 3>& r,
@@ -1278,6 +1447,10 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   // NOTATION:
   // ri = r_iS_O,
   // si - s_i_O
+  if (n_points < 2 || n_points > MAX_N_POINTS) {
+    for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
+    return 0;
+  }
   array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
                               r[2] - d1 - dE * k_E_O[2]};
@@ -1288,126 +1461,62 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
     return 0;
   }
   array<double, 3> n1_O = {r_O7S_O[1] / tmp, -r_O7S_O[0] / tmp, 0};
-  array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
-  array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
-  array<double, 3> i_6_O;
+  Eigen::Vector3d i_E_O(ROE[0], ROE[3], ROE[6]);
+  Eigen::Vector3d i_6_O;
   tmp = Norm(r_O7S_O);
   array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
                               r_O7S_O[2] / tmp};
+  const double theta_sin = sin(theta);
+  const double theta_cos = cos(theta);
   double q7_step = (q_up[6] - q_low[6]) / (n_points - 1);
-  double q7;
-  array<array<double, 2>, MAX_N_POINTS> Errs;
-  array<unsigned int, MAX_N_POINTS> close_cases_b0;
-  array<unsigned int, MAX_N_POINTS> close_cases_b1;
-  array<double, MAX_N_POINTS> q7s;
+  array<array<double, 2>, MAX_N_POINTS> SignedErrs;
+  array<array<double, 2>, MAX_N_POINTS> q7s;
+  const double step_cos = cos(-q7_step);
+  const double step_sin = sin(-q7_step);
+  Eigen::Vector3d sweep_i_6 =
+      rotate_by_axis_angle(k_E_O, -(q_low[6] - PI / 4), i_E_O);
 
   // cout << "\nn1_O = " << n1_O[0] << ", " << n1_O[1] << ", " << n1_O[2] <<
   // endl;
 
-  unsigned int n_close_cases_b0 = 0;
-  unsigned int n_close_cases_b1 = 0;
-  for (int i = 0; i < n_points; i++) {
-    q7s[i] = q_low[6] + i * q7_step;
+  for (unsigned int i = 0; i < n_points; i++) {
+    const double q7 = q_low[6] + i * q7_step;
+    Eigen::Vector3d sample_i_6 = sweep_i_6;
     // cout << "\nq7 = " << q7s[i]*180/PI << endl;
-    Errs[i] = theta_err_from_q7(q7s[i], theta, i_E_O, j_E_O, i_6_O, n1_O,
-                                r_O7S_O, u_O7S_O, q7_step, n_fine_search);
-    // cout << "errors at q7 = " << q7s[i]*180/PI << " are " << Errs[i][0] << ",
-    // " << Errs[i][1] << endl;
-    if (Errs[i][0] < ERR_THRESH) {
-      close_cases_b0[n_close_cases_b0] = i;
-      n_close_cases_b0 += 1;
-      // cout << "saved q7 (b0) = " << q7s[i]*180/PI << endl;
-    }
-    if (Errs[i][1] < ERR_THRESH) {
-      close_cases_b1[n_close_cases_b1] = i;
-      n_close_cases_b1 += 1;
-      // cout << "saved q7 (b1) = " << q7s[i] * 180 / PI << endl;
+    const SwivelSample sample =
+        theta_err_from_q7(q7, theta_sin, theta_cos, i_E_O, k_E_O, sample_i_6,
+                          n1_O, r_O7S_O, u_O7S_O, q7_step, n_fine_search, true);
+    SignedErrs[i] = sample.signed_errors;
+    q7s[i] = sample.q7s;
+    if (i + 1 < n_points) {
+      // Re-anchor occasionally so the recurrence cannot accumulate meaningful
+      // roundoff over the maximum 1000-point sweep.
+      sweep_i_6 =
+          ((i + 1) % 128 == 0)
+              ? rotate_by_axis_angle(
+                    k_E_O, -(q_low[6] + (i + 1) * q7_step - PI / 4), i_E_O)
+              : rotate_by_axis_angle(k_E_O, step_cos, step_sin, sweep_i_6);
     }
   }
 
-  if (n_close_cases_b0 + n_close_cases_b1 == 0) {
+  const SwivelMinima minima = find_swivel_minima(SignedErrs, n_points);
+  if (minima.count == 0) {
     for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
     return 0;
   }
 
-  // identify repeated cases i.e. cases where several consecutive solutions
-  // passed the threshold
-  unsigned int min;
-  vector<array<unsigned int, 2>> best(0);
-  if (n_close_cases_b0 > 0) {
-    min = close_cases_b0[0];
-    for (int i = 1; i < n_close_cases_b0; i++) {
-      if (close_cases_b0[i] == close_cases_b0[i - 1] + 1) {
-        if (Errs[close_cases_b0[i]][0] < Errs[min][0]) {
-          min = close_cases_b0[i];
-        }
-      } else {
-        best.push_back({min, 0});
-        min = close_cases_b0[i];
-      }
-    }
-    best.push_back({min, 0});
-  }
-  if (n_close_cases_b1 > 0) {
-    min = close_cases_b1[0];
-    for (int i = 1; i < n_close_cases_b1; i++) {
-      if (close_cases_b1[i] == close_cases_b1[i - 1] + 1) {
-        if (Errs[close_cases_b1[i]][1] < Errs[min][1]) {
-          min = close_cases_b1[i];
-        }
-      } else {
-        best.push_back({min, 1});
-        min = close_cases_b1[i];
-      }
-    }
-    best.push_back({min, 1});
-  }
-
-  unsigned int n_sols = static_cast<unsigned int>(best.size());
-  if (n_sols > 4) {
-    // cout << "\nWARNING: Number of solutions is" << 2 * n_sols << "- Only the
-    // first 8 solutions found will be returned.\n";
-    n_sols = 4;
-  }
-
-  // interpolation
-  double e0, e1, e2, e3, q71, q72, q7_opt;
   array<unsigned int, 2> m;
-  for (int i = 0; i < n_sols; i++) {
-    m = best[i];
-    q7_opt = q7s[m[0]];
-    if (m[0] > 1 && m[0] < n_points - 2) {
-      if (Errs[m[0] - 2][m[1]] < ERR_THRESH &&
-          Errs[m[0] + 2][m[1]] < ERR_THRESH) {
-        if (Errs[m[0] + 1][m[1]] < Errs[m[0] - 1][m[1]]) {
-          // 0=i-1, 1=i, 2=i+1, 3=i+2
-          e0 = Errs[m[0] - 1][m[1]];
-          e1 = Errs[m[0]][m[1]];
-          e2 = Errs[m[0] + 1][m[1]];
-          e3 = Errs[m[0] + 2][m[1]];
-          q71 = q7s[m[0]];
-          q72 = q7s[m[0] + 1];
-        } else {
-          // 0=i-2, 1=i-1, 2=i, 3=i+1
-          e0 = Errs[m[0] - 2][m[1]];
-          e1 = Errs[m[0] - 1][m[1]];
-          e2 = Errs[m[0]][m[1]];
-          e3 = Errs[m[0] + 1][m[1]];
-          q71 = q7s[m[0] - 1];
-          q72 = q7s[m[0]];
-        }
-        tmp = ((e1 - e0) * q71 - (e3 - e2) * q72 + (e2 - e1) * q7_step) /
-              (e1 - e0 - e3 + e2);
-        if (tmp > q71 && tmp < q72) q7_opt = tmp;
-      }
-    }
-    franka_ik_q7_one_sol(q7_opt, i_E_O, j_E_O, k_E_O, i_6_O, r_O7S_O, m[1],
-                         qsols, i, q1_sing);
+  for (unsigned int i = 0; i < minima.count; i++) {
+    m = minima.values[i];
+    const double q7_opt =
+        interpolate_swivel_q7(m[0], m[1], n_points, SignedErrs, q7s);
+    franka_ik_q7_one_sol(q7_opt, i_E_O, k_E_O, i_6_O, r_O7S_O, m[1], qsols, i,
+                         q1_sing);
   }
-  for (int i = 2 * n_sols; i < 8; ++i) {
+  for (int i = 2 * minima.count; i < 8; ++i) {
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   }
-  return 2 * n_sols;
+  return 2 * minima.count;
 }
 
 double franka_swivel(const array<double, 7>& q) {
@@ -1455,12 +1564,11 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   // NOTATION:
   // ri = r_iS_O,
   // si - s_i_O,
-  array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
-  array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
+  Eigen::Vector3d i_E_O(ROE[0], ROE[3], ROE[6]);
   array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
-  array<double, 3> i_6_O;
+  Eigen::Vector3d i_6_O = rotate_by_axis_angle(k_E_O, -(q7 - PI / 4), i_E_O);
   array<double, 3> s6;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
+  Cross_(k_E_O, i_6_O, s6);
   array<double, 3> r6 = {r[0] - dE * k_E_O[0] - a7 * i_6_O[0],
                          r[1] - dE * k_E_O[1] - a7 * i_6_O[1],
                          r[2] - d1 - dE * k_E_O[2] - a7 * i_6_O[2]};
@@ -1474,8 +1582,8 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     }
     return 0;
   }
-  double actmp = acos(tmp);
-  double alpha2 = beta2 + actmp;
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O = Cross(k_C_O, s6);
   tmp = Norm(i_C_O);
@@ -1490,31 +1598,34 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
-    sa2 = sin(alpha2);
-    ca2 = cos(alpha2);
+    // Same `continue`-skips-the-advance shape as in
+    // franka_ik_q7. See README.md.
+    const double branch_sin_actmp = i == 0 ? sin_actmp : -sin_actmp;
+    sa2 = sin_beta2 * cos_actmp + cos_beta2 * branch_sin_actmp;
+    ca2 = cos_beta2 * cos_actmp - sin_beta2 * branch_sin_actmp;
     tmp = -rz * ca2 / (ry * sa2);
     if (!clamp_trig_roundoff(tmp)) continue;
-    tmp = asin(tmp);
-    v[0] = -sa2 * cos(tmp);
-    v[1] = -sa2 * sin(tmp);
+    const double sin_gamma = tmp;
+    const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+    v[0] = -sa2 * cos_gamma;
+    v[1] = -sa2 * sin_gamma;
     v[2] = -ca2;
     s5s[n_sols] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
                    i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
                    i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-    tmp = 2 * sa2 * cos(tmp);
+    tmp = 2 * sa2 * cos_gamma;
     // s5[n_sols+1] = s5s[n_sols] + (2*sa2*cos(tmp)*i_C_O);
     s5s[n_sols + 1] = {s5s[n_sols][0] + tmp * i_C_O[0],
                        s5s[n_sols][1] + tmp * i_C_O[1],
                        s5s[n_sols][2] + tmp * i_C_O[2]};
     n_sols += 2;
-    alpha2 = beta2 - actmp;
   }
   // Jsols.resize(2 * n_sols);
   // vector<array<double, 7>> sols;
   array<double, 6> sol1;
   array<double, 3> sol2;
   array<double, 3> s4, r4, s3, s2, s5;
-  for (int i = 0; i < n_sols; i++) {
+  for (unsigned int i = 0; i < n_sols; i++) {
     s5 = s5s[i];
     Cross_(s5, r6, s4);
     tmp = Norm(s4);
@@ -1523,18 +1634,19 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     Cross_(s5, s4, r4);
     r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
           r6[2] - d5 * s5[2] + a5 * r4[2]};
-    rotate_by_beta1_scaled(s4, r4, s3);
+    rotate_by_axis_angle(s4, beta1, r4, s3);
+    tmp = Norm(s3);
+    s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
-    if (tmp > SING_TOL * SING_TOL) {
+    if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
       s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
     } else {
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     }
     save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, i, Jacobian_ee);
     if (joint_angles) {
-      Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
-      sol1 = q_from_J(tmp_J);
-      sol2 = q_from_flipped_shoulder(sol1);
+      sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
+      sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
       qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
       check_limits(qsols[2 * i], 7);
       qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
@@ -1657,17 +1769,18 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       Cross_(s5, s4, r4);
       r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
             r6[2] - d5 * s5[2] + a5 * r4[2]};
-      rotate_by_beta1_scaled(s4, r4, s3);
+      rotate_by_axis_angle(s4, beta1, r4, s3);
+      tmp = Norm(s3);
+      s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
-      if (tmp > SING_TOL * SING_TOL)
+      if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
       if (joint_angles) {
-        Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
-        sol1 = q_from_J(tmp_J);
-        sol2 = q_from_flipped_shoulder(sol1);
+        sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
+        sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
         check_limits(qsols[2 * ind], 7);
@@ -1758,6 +1871,7 @@ static unsigned int franka_J_ik_q6_parallel(
       r_O4Q_Q = {r_O6pQ_Q[0] + a5 * i_4_Q[0], r_O6pQ_Q[1] + a5 * i_4_Q[1],
                  r_O6pQ_Q[2] + a5 * i_4_Q[2]};
       Cross_(r_O6pQ_Q, k, s6_Q);
+      s6_Q = {s6_Q[0] / a7, s6_Q[1] / a7, s6_Q[2] / a7};
       r_O6Q_Q = {r_O6pQ_Q[0], r_O6pQ_Q[1], r_O6pQ_Q[2] - sgn * d5};
       rs << r_O4Q_Q[0], r_O6Q_Q[0], r_O4Q_Q[1], r_O6Q_Q[1], r_O4Q_Q[2],
           r_O6Q_Q[2];
@@ -1767,9 +1881,11 @@ static unsigned int franka_J_ik_q6_parallel(
       Cross_(i_4_Q, s5_Q, s4_Q);
       tmp_v = {r_O4Q_Q[0] - r_SQ_Q[0], r_O4Q_Q[1] - r_SQ_Q[1],
                r_O4Q_Q[2] - r_SQ_Q[2]};
-      rotate_by_beta1_scaled(s4_Q, tmp_v, s3_Q);
-      partial_J_Q << s3_Q[0], s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1], s4_Q[1],
-          s5_Q[1], s6_Q[1], s3_Q[2], s4_Q[2], s5_Q[2], s6_Q[2];
+      rotate_by_axis_angle(s4_Q, beta1, tmp_v, s3_Q);
+      tmp = Norm(s3_Q);
+      // s3_Q = {s3_Q[0]/tmp,s3_Q[1]/tmp,s3_Q[2]/tmp};
+      partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
+          s4_Q[1], s5_Q[1], s6_Q[1], s3_Q[2] / tmp, s4_Q[2], s5_Q[2], s6_Q[2];
       partial_J_O = ROQ * partial_J_Q;
       s3 = {partial_J_O(0, 0), partial_J_O(1, 0), partial_J_O(2, 0)};
       s4 = {partial_J_O(0, 1), partial_J_O(1, 1), partial_J_O(2, 1)};
@@ -1777,15 +1893,14 @@ static unsigned int franka_J_ik_q6_parallel(
       s6 = {partial_J_O(0, 3), partial_J_O(1, 3), partial_J_O(2, 3)};
       q7 = atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
-      if (tmp > SING_TOL * SING_TOL)
+      if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
       if (joint_angles) {
-        Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
-        sol1 = q_from_J(tmp_J);
-        sol2 = q_from_flipped_shoulder(sol1);
+        sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
+        sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
         check_limits(qsols[2 * ind], 7);
@@ -1836,7 +1951,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
       SING_TOL * SING_TOL)
     return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
                           Jacobian_ee, q1_sing);
-  if (sin(q6) * sin(q6) < SING_TOL * SING_TOL)
+  if (sin(q6) * sin(q6) < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL)
     // PARALLEL CASE:
     return franka_J_ik_q6_parallel(r, r_ES_O, ROE, cos(q6) >= 0 ? 1 : -1, Jsols,
                                    qsols, joint_angles, Jacobian_ee, q1_sing);
@@ -1882,7 +1997,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   double q7s[4];
   double d, u1, u2;
   unsigned int n_sols = 0;
-  for (int i = 0; i < n_gamma_sols; i++) {
+  for (unsigned int i = 0; i < n_gamma_sols; i++) {
     d = lP * cos(gamma2s[i]);
     tmp = (d + Cz * cg1) / (sqrt(Cx * Cx * sg1 * sg1 + Cy * Cy * sg1 * sg1));
     if (tmp > 1) {
@@ -1911,7 +2026,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   array<double, 6> sol1;
   array<double, 3> sol2;
   unsigned int assembled_sols = 0;
-  for (int i = 0; i < n_sols; i++) {
+  for (unsigned int i = 0; i < n_sols; i++) {
     r6 = {r_PS_O[0] - lC * s5s[i][0], r_PS_O[1] - lC * s5s[i][1],
           r_PS_O[2] - lC * s5s[i][2]};
     tmp_v = {r_O7S_O[0] - r6[0], r_O7S_O[1] - r6[1], r_O7S_O[2] - r6[2]};
@@ -1926,19 +2041,21 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
           r6[1] - d5 * s5s[i][1] + a5 * tmp_v[1],
           r6[2] - d5 * s5s[i][2] + a5 * tmp_v[2]};
     tmp = Norm(r4);
+    // See the joint-angle solver above: reject algebraic roots that cannot
+    // assemble the fixed-length upper-arm link.
     if (fabs(tmp - b1) > SING_TOL) continue;
-    rotate_by_beta1_scaled(s4, r4, s3);
+    rotate_by_axis_angle(s4, beta1, r4, s3);
+    s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
-    if (tmp > SING_TOL * SING_TOL)
+    if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
       s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
     else
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     save_J_sol(s2, s3, s4, s5s[i], s6, s7, r4, r6, r, Jsols, assembled_sols,
                Jacobian_ee);
     if (joint_angles) {
-      Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5s[i], s6, s7);
-      sol1 = q_from_J(tmp_J);
-      sol2 = q_from_flipped_shoulder(sol1);
+      sol1 = q_from_axes(s2, s3, s4, s5s[i], s6, s7);
+      sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
       qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                    sol1[4], sol1[5], q7s[i]};
       check_limits(qsols[2 * assembled_sols], 7);
@@ -1964,25 +2081,30 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
 // FUNCTIONS FOR SWIVEL ANGLE (JACOBIAN)
 
 static void franka_J_ik_q7_one_sol(
-    const double q7, const array<double, 3>& i_E_O,
-    const array<double, 3>& j_E_O, const array<double, 3>& k_E_O,
-    array<double, 3>& i_6_O, const array<double, 3>& r_O7S_O,
-    const array<double, 3>& r, array<array<array<double, 6>, 7>, 8>& Jsols,
+    const double q7, const Eigen::Vector3d& i_E_O,
+    const array<double, 3>& k_E_O, Eigen::Vector3d& i_6_O,
+    const array<double, 3>& r_O7S_O, const array<double, 3>& r,
+    array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, unsigned int ind,
     const bool joint_angles, const char Jacobian_ee, const unsigned int branch,
     const double q1_sing) {
   // returns the two solution related to one single branch of the IK with q7 as
   // free variable. The results are stored in Jsols[2*ind] and Jsols[2*ind+1]
-  array<double, 3> s6;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
+  i_6_O = rotate_by_axis_angle(k_E_O, -(q7 - PI / 4), i_E_O);
+  array<double, 3> s6 = Cross(k_E_O, i_6_O);
   array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
                          r_O7S_O[2] - a7 * i_6_O[2]};
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  // The exception tmp*tmp>1 was already handled when Errs was generated
-  if (tmp > 1) tmp = 1;
-  double actmp = acos(tmp);
-  double alpha2 = beta2 + actmp;
+  if (!clamp_trig_roundoff(tmp)) {
+    for (unsigned int solution : {2 * ind, 2 * ind + 1}) {
+      fill(qsols[solution].begin(), qsols[solution].end(), NAN);
+      for (auto& row : Jsols[solution]) fill(row.begin(), row.end(), NAN);
+    }
+    return;
+  }
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O = Cross(k_C_O, s6);
   tmp = Norm(i_C_O);
@@ -1990,20 +2112,25 @@ static void franka_J_ik_q7_one_sol(
   array<double, 3> j_C_O = Cross(k_C_O, i_C_O);
   double ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
   double rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
-  array<array<double, 3>, 4> s5s;
-  double sa2, ca2;
-  sa2 = sin(alpha2);
-  ca2 = cos(alpha2);
+  const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+  const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
   tmp = -rz * ca2 / (ry * sa2);
-  // The exception tmp*tmp>1 was already handled when Errs was generated
-  tmp = asin(tmp);
-  double v[3] = {-sa2 * cos(tmp), -sa2 * sin(tmp), -ca2};
+  if (!clamp_trig_roundoff(tmp)) {
+    for (unsigned int solution : {2 * ind, 2 * ind + 1}) {
+      fill(qsols[solution].begin(), qsols[solution].end(), NAN);
+      for (auto& row : Jsols[solution]) fill(row.begin(), row.end(), NAN);
+    }
+    return;
+  }
+  const double sin_gamma = tmp;
+  const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+  double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
   array<double, 3> s5;
   s5 = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
         i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
         i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
   if (branch == 1) {
-    tmp = 2 * sa2 * cos(tmp);
+    tmp = 2 * sa2 * cos_gamma;
     s5 = {s5[0] + tmp * i_C_O[0], s5[1] + tmp * i_C_O[1],
           s5[2] + tmp * i_C_O[2]};
   }
@@ -2016,17 +2143,18 @@ static void franka_J_ik_q7_one_sol(
   r4 = Cross(s5, s4);
   r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
         r6[2] - d5 * s5[2] + a5 * r4[2]};
-  rotate_by_beta1_scaled(s4, r4, s3);
+  rotate_by_axis_angle(s4, beta1, r4, s3);
+  tmp = Norm(s3);
+  s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
   tmp = s3[1] * s3[1] + s3[0] * s3[0];
-  if (tmp > SING_TOL * SING_TOL)
+  if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
   else
     s2 = {sin(q1_sing), cos(q1_sing), 0};
   save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, ind, Jacobian_ee);
   if (joint_angles) {
-    Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
-    sol1 = q_from_J(tmp_J);
-    sol2 = q_from_flipped_shoulder(sol1);
+    sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
+    sol2 = q_from_flipped_shoulder_axes(s2, s3, s4);
     qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
     check_limits(qsols[2 * ind], 7);
     qsols[2 * ind + 1] = {sol2[0],           sol2[1],
@@ -2060,6 +2188,13 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   // NOTATION:
   // ri = r_iS_O,
   // si - s_i_O,
+  if (n_points < 2 || n_points > MAX_N_POINTS) {
+    for (unsigned int i = 0; i < qsols.size(); ++i) {
+      fill(qsols[i].begin(), qsols[i].end(), NAN);
+      for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
+    }
+    return 0;
+  }
   array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
   // r_O7S_O = r_EO_O + r_OS_O + r_O7E_O = r_EO_O - (0,0,d1) - dE*k_E_O
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
@@ -2074,35 +2209,39 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
     return 0;
   }
   array<double, 3> n1_O = {r_O7S_O[1] / tmp, -r_O7S_O[0] / tmp, 0};
-  array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
-  array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
-  array<double, 3> i_6_O;
+  Eigen::Vector3d i_E_O(ROE[0], ROE[3], ROE[6]);
+  Eigen::Vector3d i_6_O;
   tmp = Norm(r_O7S_O);
   array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
                               r_O7S_O[2] / tmp};
+  const double theta_sin = sin(theta);
+  const double theta_cos = cos(theta);
   double q7_step = (q_up[6] - q_low[6]) / (n_points - 1);
-  double q7;
-  array<array<double, 2>, MAX_N_POINTS> Errs;
-  array<unsigned int, MAX_N_POINTS> close_cases_b0;
-  array<unsigned int, MAX_N_POINTS> close_cases_b1;
-  array<double, MAX_N_POINTS> q7s;
-  unsigned int n_close_cases_b0 = 0;
-  unsigned int n_close_cases_b1 = 0;
-  for (int i = 0; i < n_points; i++) {
-    q7s[i] = q_low[6] + i * q7_step;
-    Errs[i] = theta_err_from_q7(q7s[i], theta, i_E_O, j_E_O, i_6_O, n1_O,
-                                r_O7S_O, u_O7S_O, q7_step, n_fine_search);
-    if (Errs[i][0] < ERR_THRESH) {
-      close_cases_b0[n_close_cases_b0] = i;
-      n_close_cases_b0 += 1;
-    }
-    if (Errs[i][1] < ERR_THRESH) {
-      close_cases_b1[n_close_cases_b1] = i;
-      n_close_cases_b1 += 1;
+  array<array<double, 2>, MAX_N_POINTS> SignedErrs;
+  array<array<double, 2>, MAX_N_POINTS> q7s;
+  const double step_cos = cos(-q7_step);
+  const double step_sin = sin(-q7_step);
+  Eigen::Vector3d sweep_i_6 =
+      rotate_by_axis_angle(k_E_O, -(q_low[6] - PI / 4), i_E_O);
+  for (unsigned int i = 0; i < n_points; i++) {
+    const double q7 = q_low[6] + i * q7_step;
+    Eigen::Vector3d sample_i_6 = sweep_i_6;
+    const SwivelSample sample =
+        theta_err_from_q7(q7, theta_sin, theta_cos, i_E_O, k_E_O, sample_i_6,
+                          n1_O, r_O7S_O, u_O7S_O, q7_step, n_fine_search, true);
+    SignedErrs[i] = sample.signed_errors;
+    q7s[i] = sample.q7s;
+    if (i + 1 < n_points) {
+      sweep_i_6 =
+          ((i + 1) % 128 == 0)
+              ? rotate_by_axis_angle(
+                    k_E_O, -(q_low[6] + (i + 1) * q7_step - PI / 4), i_E_O)
+              : rotate_by_axis_angle(k_E_O, step_cos, step_sin, sweep_i_6);
     }
   }
 
-  if (n_close_cases_b0 + n_close_cases_b1 == 0) {
+  const SwivelMinima minima = find_swivel_minima(SignedErrs, n_points);
+  if (minima.count == 0) {
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -2110,85 +2249,18 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
     return 0;
   }
 
-  // identify repeated cases i.e. cases where several consecutive solutions
-  // passed the threshold
-  unsigned int min;
-  vector<array<unsigned int, 2>> best(0);
-  if (n_close_cases_b0 > 0) {
-    min = close_cases_b0[0];
-    for (int i = 1; i < n_close_cases_b0; i++) {
-      if (close_cases_b0[i] == close_cases_b0[i - 1] + 1) {
-        if (Errs[close_cases_b0[i]][0] < Errs[min][0]) {
-          min = close_cases_b0[i];
-        }
-      } else {
-        best.push_back({min, 0});
-        min = close_cases_b0[i];
-      }
-    }
-    best.push_back({min, 0});
-  }
-  if (n_close_cases_b1 > 0) {
-    min = close_cases_b1[0];
-    for (int i = 1; i < n_close_cases_b1; i++) {
-      if (close_cases_b1[i] == close_cases_b1[i - 1] + 1) {
-        if (Errs[close_cases_b1[i]][1] < Errs[min][1]) {
-          min = close_cases_b1[i];
-        }
-      } else {
-        best.push_back({min, 1});
-        min = close_cases_b1[i];
-      }
-    }
-    best.push_back({min, 1});
-  }
-
-  unsigned int n_sols = static_cast<unsigned int>(best.size());
-  if (n_sols > 4) {
-    // cout << "\nWARNING: Number of solutions is" << 2 * n_sols << "- Only the
-    // first 8 solutions found will be returned.\n";
-    n_sols = 4;
-  }
-
-  // interpolation
-  double e0, e1, e2, e3, q71, q72, q7_opt;
   array<unsigned int, 2> m;
-  for (int i = 0; i < n_sols; i++) {
-    m = best[i];
-    q7_opt = q7s[m[0]];
-    if (m[0] > 1 && m[0] < n_points - 2) {
-      if (Errs[m[0] - 2][m[1]] < ERR_THRESH &&
-          Errs[m[0] + 2][m[1]] < ERR_THRESH) {
-        if (Errs[m[0] + 1][m[1]] < Errs[m[0] - 1][m[1]]) {
-          // 0=i-1, 1=i, 2=i+1, 3=i+2
-          e0 = Errs[m[0] - 1][m[1]];
-          e1 = Errs[m[0]][m[1]];
-          e2 = Errs[m[0] + 1][m[1]];
-          e3 = Errs[m[0] + 2][m[1]];
-          q71 = q7s[m[0]];
-          q72 = q7s[m[0] + 1];
-        } else {
-          // 0=i-2, 1=i-1, 2=i, 3=i+1
-          e0 = Errs[m[0] - 2][m[1]];
-          e1 = Errs[m[0] - 1][m[1]];
-          e2 = Errs[m[0]][m[1]];
-          e3 = Errs[m[0] + 1][m[1]];
-          q71 = q7s[m[0] - 1];
-          q72 = q7s[m[0]];
-        }
-        tmp = ((e1 - e0) * q71 - (e3 - e2) * q72 + (e2 - e1) * q7_step) /
-              (e1 - e0 - e3 + e2);
-        if (tmp > q71 && tmp < q72) q7_opt = tmp;
-      }
-    }
-    franka_J_ik_q7_one_sol(q7_opt, i_E_O, j_E_O, k_E_O, i_6_O, r_O7S_O, r,
-                           Jsols, qsols, i, joint_angles, Jacobian_ee, m[1],
-                           q1_sing);
+  for (unsigned int i = 0; i < minima.count; i++) {
+    m = minima.values[i];
+    const double q7_opt =
+        interpolate_swivel_q7(m[0], m[1], n_points, SignedErrs, q7s);
+    franka_J_ik_q7_one_sol(q7_opt, i_E_O, k_E_O, i_6_O, r_O7S_O, r, Jsols,
+                           qsols, i, joint_angles, Jacobian_ee, m[1], q1_sing);
   }
-  for (int i = 2 * n_sols; i < 8; ++i) {
+  for (int i = 2 * minima.count; i < 8; ++i) {
     for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
   }
-  for (int i = joint_angles ? 2 * n_sols : 0; i < 8; i++)
+  for (int i = joint_angles ? 2 * minima.count : 0; i < 8; i++)
     fill(qsols[i].begin(), qsols[i].end(), NAN);
-  return 2 * n_sols;
+  return 2 * minima.count;
 }
