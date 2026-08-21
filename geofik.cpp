@@ -444,10 +444,69 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const char ee) {
   return Jarr;
 }
 
+static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle) {
+  const double c = cos(angle);
+  const double s = sin(angle);
+  const Eigen::Vector3d x = rotation.col(0);
+  const Eigen::Vector3d y = rotation.col(1);
+  rotation.col(0) = c * x + s * y;
+  rotation.col(1) = -s * x + c * y;
+}
+
+static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
+                                         const double angle, const int sign) {
+  const double c = cos(angle);
+  const double s = sin(angle);
+  const Eigen::Vector3d x = rotation.col(0);
+  const Eigen::Vector3d y = rotation.col(1);
+  const Eigen::Vector3d z = rotation.col(2);
+  if (sign > 0) {
+    rotation.col(0) = c * x + s * z;
+    rotation.col(1) = -s * x + c * z;
+    rotation.col(2) = -y;
+  } else {
+    rotation.col(0) = c * x - s * z;
+    rotation.col(1) = -s * x - c * z;
+    rotation.col(2) = y;
+  }
+}
+
+static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
+  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d position(0.0, 0.0, d1);
+  post_rotate_z(rotation, q[0]);
+  post_rotate_quarter_x_then_z(rotation, q[1], -1);
+  position -= d3 * rotation.col(1);
+  post_rotate_quarter_x_then_z(rotation, q[2], 1);
+  position += a4 * rotation.col(0);
+  post_rotate_quarter_x_then_z(rotation, q[3], 1);
+  position += -a5 * rotation.col(0) + d5 * rotation.col(1);
+  post_rotate_quarter_x_then_z(rotation, q[4], -1);
+  post_rotate_quarter_x_then_z(rotation, q[5], 1);
+  position += a7 * rotation.col(0);
+  post_rotate_quarter_x_then_z(rotation, q[6], 1);
+  position += 0.107 * rotation.col(2);
+
+  Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+  transform.block<3, 3>(0, 0) = rotation;
+  transform.block<3, 1>(0, 3) = position;
+  return transform;
+}
+
 Eigen::Matrix4d franka_fk(const array<double, 7>& q, const char ee) {
   // Forward kinematics function
   // INPUT: joint angles q, and end effector name ee
   // OUTPUT: TOee is the transformation matrix of frame ee w.r.t. frame O
+  if (ee == 'F' || ee == '8') return franka_flange_fk(q);
+  if (ee == 'E') {
+    Eigen::Matrix4d transform = franka_flange_fk(q);
+    Eigen::Matrix3d rotation = transform.block<3, 3>(0, 0);
+    transform.block<3, 1>(0, 3) += 0.1034 * rotation.col(2);
+    post_rotate_z(rotation, -PI / 4);
+    transform.block<3, 3>(0, 0) = rotation;
+    return transform;
+  }
+
   unsigned int een = ee_number(ee);
   array<Eigen::Matrix4d, 9> Ti;
   get_frame_transforms(Ti, q);
