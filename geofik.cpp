@@ -589,7 +589,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
-      SING_TOL)
+      SING_TOL * SING_TOL)
     return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
                               r_ES_O[2] - dE * ROE[8]};
@@ -840,7 +840,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
-      SING_TOL)
+      SING_TOL * SING_TOL)
     return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
   if (sin(q6) * sin(q6) < SING_TOL * SING_TOL)  // PARALLEL CASE:
     return franka_ik_q6_parallel(r_ES_O, ROE, cos(q6) >= 0 ? 1 : -1, qsols,
@@ -1549,7 +1549,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
-      SING_TOL)
+      SING_TOL * SING_TOL)
     return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
                           Jacobian_ee, q1_sing);
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
@@ -1813,7 +1813,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
-      SING_TOL)
+      SING_TOL * SING_TOL)
     return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
                           Jacobian_ee, q1_sing);
   if (sin(q6) * sin(q6) < SING_TOL * SING_TOL)
