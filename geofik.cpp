@@ -53,6 +53,20 @@ constexpr double beta2 = 0.21162680876562978;
 // tolerance for entering in singularity mode
 constexpr double SING_TOL = 1e-5;
 
+// Inverse-trig arguments may exceed their domain only by roundoff.
+constexpr double TRIG_DOMAIN_TOL = 1e-8;
+
+static bool clamp_trig_roundoff(double& value) {
+  if (value > 1.0) {
+    if (value - 1.0 > TRIG_DOMAIN_TOL) return false;
+    value = 1.0;
+  } else if (value < -1.0) {
+    if (-1.0 - value > TRIG_DOMAIN_TOL) return false;
+    value = -1.0;
+  }
+  return true;
+}
+
 // error threshold for swivel angle solver
 // constexpr double ERR_THRESH = 0.01; // this slightly smaller than 1deg
 constexpr double ERR_THRESH =
@@ -477,16 +491,12 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
                          r[2] - d1 - dE * k_E_O[2] - a7 * i_6_O[2]};
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  if (tmp > 1) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL) {
-      tmp = 1;
-    } else {
-      geofik_log() << "ERROR: unable to assembly kinematic chain";
-      for (int i = 0; i < 8; ++i) {
-        fill(qsols[i].begin(), qsols[i].end(), NAN);
-      }
-      return 0;
+  if (!clamp_trig_roundoff(tmp)) {
+    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    for (int i = 0; i < 8; ++i) {
+      fill(qsols[i].begin(), qsols[i].end(), NAN);
     }
+    return 0;
   }
   double actmp = acos(tmp);
   double alpha2 = beta2 + actmp;
@@ -509,12 +519,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     sa2 = sin(alpha2);
     ca2 = cos(alpha2);
     tmp = -rz * ca2 / (ry * sa2);
-    if (tmp * tmp > 1) {
-      if (fabs(fabs(tmp) - 1.0) < 0.04)
-        tmp = tmp > 0.0 ? 1.0 : -1.0;
-      else
-        continue;
-    }
+    if (!clamp_trig_roundoff(tmp)) continue;
     tmp = asin(tmp);
     v[0] = -sa2 * cos(tmp);
     v[1] = -sa2 * sin(tmp);
@@ -894,12 +899,12 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     tmp = (d + Cz * cg1) / (sqrt(Cx * Cx * sg1 * sg1 + Cy * Cy * sg1 * sg1));
     // cout << "tmp at cone: " << tmp;
     if (tmp > 1) {
-      if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
+      if ((tmp - 1) * (tmp - 1) < TRIG_DOMAIN_TOL * TRIG_DOMAIN_TOL)
         tmp = 1;
       else
         continue;
     } else if (tmp < -1) {
-      if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
+      if ((tmp + 1) * (tmp + 1) < TRIG_DOMAIN_TOL * TRIG_DOMAIN_TOL)
         tmp = -1;
       else
         continue;
@@ -921,6 +926,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   array<double, 3> s2, s3, s4, s6, r4, r6;
   array<double, 6> sol1;
   array<double, 3> sol2;
+  unsigned int assembled_sols = 0;
   for (int i = 0; i < n_sols; i++) {
     r6 = {r_PS_O[0] - lC * s5s[i][0], r_PS_O[1] - lC * s5s[i][1],
           r_PS_O[2] - lC * s5s[i][2]};
@@ -935,6 +941,8 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     r4 = {r6[0] - d5 * s5s[i][0] + a5 * tmp_v[0],
           r6[1] - d5 * s5s[i][1] + a5 * tmp_v[1],
           r6[2] - d5 * s5s[i][2] + a5 * tmp_v[2]};
+    tmp = Norm(r4);
+    if (fabs(tmp - b1) > SING_TOL) continue;
     rotate_by_axis_angle(s4, beta1, r4, s3);
     tmp = Norm(s3);
     s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
@@ -947,18 +955,23 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     sol1 = q_from_J(tmp_J);
     tmp_J.col(1) = -1 * tmp_J.col(1);
     sol2 = q_from_low_J(tmp_J);
-    qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3],
-                    sol1[4], sol1[5], q7s[i]};
-    check_limits(qsols[2 * i], 7);
-    qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
-                        qsols[2 * i][3], qsols[2 * i][4], qsols[2 * i][5],
-                        qsols[2 * i][6]};
-    check_limits(qsols[2 * i + 1], 3);
+    qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
+                                 sol1[4], sol1[5], q7s[i]};
+    check_limits(qsols[2 * assembled_sols], 7);
+    qsols[2 * assembled_sols + 1] = {sol2[0],
+                                     sol2[1],
+                                     sol2[2],
+                                     qsols[2 * assembled_sols][3],
+                                     qsols[2 * assembled_sols][4],
+                                     qsols[2 * assembled_sols][5],
+                                     qsols[2 * assembled_sols][6]};
+    check_limits(qsols[2 * assembled_sols + 1], 3);
+    assembled_sols++;
   }
-  for (int i = 2 * n_sols; i < 8; ++i) {
+  for (int i = 2 * assembled_sols; i < 8; ++i) {
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   }
-  return 2 * n_sols;
+  return 2 * assembled_sols;
 }
 
 // FUNCTIONS FOR SWIVEL ANGLE
@@ -1426,17 +1439,13 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                          r[2] - d1 - dE * k_E_O[2] - a7 * i_6_O[2]};
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  if (tmp > 1) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL) {
-      tmp = 1;
-    } else {
-      geofik_log() << "ERROR: unable to assembly kinematic chain";
-      for (int i = 0; i < 8; ++i) {
-        fill(qsols[i].begin(), qsols[i].end(), NAN);
-        for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
-      }
-      return 0;
+  if (!clamp_trig_roundoff(tmp)) {
+    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    for (int i = 0; i < 8; ++i) {
+      fill(qsols[i].begin(), qsols[i].end(), NAN);
+      for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
     }
+    return 0;
   }
   double actmp = acos(tmp);
   double alpha2 = beta2 + actmp;
@@ -1457,7 +1466,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     sa2 = sin(alpha2);
     ca2 = cos(alpha2);
     tmp = -rz * ca2 / (ry * sa2);
-    if (tmp * tmp > 1) continue;
+    if (!clamp_trig_roundoff(tmp)) continue;
     tmp = asin(tmp);
     v[0] = -sa2 * cos(tmp);
     v[1] = -sa2 * sin(tmp);
@@ -1866,12 +1875,12 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     d = lP * cos(gamma2s[i]);
     tmp = (d + Cz * cg1) / (sqrt(Cx * Cx * sg1 * sg1 + Cy * Cy * sg1 * sg1));
     if (tmp > 1) {
-      if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
+      if ((tmp - 1) * (tmp - 1) < TRIG_DOMAIN_TOL * TRIG_DOMAIN_TOL)
         tmp = 1;
       else
         continue;
     } else if (tmp < -1) {
-      if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
+      if ((tmp + 1) * (tmp + 1) < TRIG_DOMAIN_TOL * TRIG_DOMAIN_TOL)
         tmp = -1;
       else
         continue;
@@ -1890,6 +1899,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   array<double, 3> s2, s3, s4, s6, r4, r6;
   array<double, 6> sol1;
   array<double, 3> sol2;
+  unsigned int assembled_sols = 0;
   for (int i = 0; i < n_sols; i++) {
     r6 = {r_PS_O[0] - lC * s5s[i][0], r_PS_O[1] - lC * s5s[i][1],
           r_PS_O[2] - lC * s5s[i][2]};
@@ -1904,6 +1914,8 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     r4 = {r6[0] - d5 * s5s[i][0] + a5 * tmp_v[0],
           r6[1] - d5 * s5s[i][1] + a5 * tmp_v[1],
           r6[2] - d5 * s5s[i][2] + a5 * tmp_v[2]};
+    tmp = Norm(r4);
+    if (fabs(tmp - b1) > SING_TOL) continue;
     rotate_by_axis_angle(s4, beta1, r4, s3);
     tmp = Norm(s3);
     s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
@@ -1912,27 +1924,33 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
       s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
     else
       s2 = {sin(q1_sing), cos(q1_sing), 0};
-    save_J_sol(s2, s3, s4, s5s[i], s6, s7, r4, r6, r, Jsols, i, Jacobian_ee);
+    save_J_sol(s2, s3, s4, s5s[i], s6, s7, r4, r6, r, Jsols, assembled_sols,
+               Jacobian_ee);
     if (joint_angles) {
       Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5s[i], s6, s7);
       sol1 = q_from_J(tmp_J);
       tmp_J.col(1) = -1 * tmp_J.col(1);
       sol2 = q_from_low_J(tmp_J);
-      qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3],
-                      sol1[4], sol1[5], q7s[i]};
-      check_limits(qsols[2 * i], 7);
-      qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
-                          qsols[2 * i][3], qsols[2 * i][4], qsols[2 * i][5],
-                          qsols[2 * i][6]};
-      check_limits(qsols[2 * i + 1], 3);
+      qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
+                                   sol1[4], sol1[5], q7s[i]};
+      check_limits(qsols[2 * assembled_sols], 7);
+      qsols[2 * assembled_sols + 1] = {sol2[0],
+                                       sol2[1],
+                                       sol2[2],
+                                       qsols[2 * assembled_sols][3],
+                                       qsols[2 * assembled_sols][4],
+                                       qsols[2 * assembled_sols][5],
+                                       qsols[2 * assembled_sols][6]};
+      check_limits(qsols[2 * assembled_sols + 1], 3);
     }
+    assembled_sols++;
   }
-  for (int i = 2 * n_sols; i < 8; ++i) {
+  for (int i = 2 * assembled_sols; i < 8; ++i) {
     for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
   }
-  for (int i = joint_angles ? 2 * n_sols : 0; i < 8; i++)
+  for (int i = joint_angles ? 2 * assembled_sols : 0; i < 8; i++)
     fill(qsols[i].begin(), qsols[i].end(), NAN);
-  return 2 * n_sols;
+  return 2 * assembled_sols;
 }
 
 // FUNCTIONS FOR SWIVEL ANGLE (JACOBIAN)
