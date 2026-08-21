@@ -100,7 +100,7 @@ constexpr double TWO_PI = 2.0 * PI;
 constexpr double ERR_THRESH = 0.0447;  // slightly smaller than 3deg
 const double TAN_ERR_THRESH = tan(ERR_THRESH);
 // max number of points in discretisation for swivel angle solver
-const unsigned int MAX_N_POINTS = GEOFIK_MAX_N_POINTS;
+constexpr unsigned int MAX_N_POINTS = 1000;
 
 // These were `const` in upstream and hard-coded to the
 // Panda joint limits. They are now mutable and settable via
