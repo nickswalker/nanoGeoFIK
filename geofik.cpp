@@ -276,9 +276,26 @@ static double signed_angle(const array<double, 3>& v1,
   return atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
 }
 
+static double opposite_principal_angle(const double angle) {
+  return angle > 0.0 ? angle - PI : angle + PI;
+}
+
+static array<double, 3> q_from_flipped_shoulder(const array<double, 6>& q) {
+  return {opposite_principal_angle(q[0]), -q[1],
+          opposite_principal_angle(q[2])};
+}
+
 static void check_limits(array<double, 7>& q, int n) {
   for (int i = 0; i < n; i++) {
-    q[i] = q_mid[i] + atan2(sin(q[i] - q_mid[i]), cos(q[i] - q_mid[i]));
+    double centered = q[i] - q_mid[i];
+    if (centered > PI) {
+      centered = centered <= 3.0 * PI ? centered - 2.0 * PI
+                                      : atan2(sin(centered), cos(centered));
+    } else if (centered < -PI) {
+      centered = centered >= -3.0 * PI ? centered + 2.0 * PI
+                                       : atan2(sin(centered), cos(centered));
+    }
+    q[i] = q_mid[i] + centered;
     if (q[i] < q_low[i] || q[i] > q_up[i]) q[i] = NAN;
   }
 }
@@ -295,22 +312,6 @@ static array<double, 6> q_from_J(const Eigen::Matrix<double, 3, 7>& J) {
     Eigen::Matrix3d R_rot = R_axis_angle(s, q[i]);
     J_old.block(0, i + 1, 3, dof - (i + 1)) =
         R_rot * J_old.block(0, i + 1, 3, dof - (i + 1));
-  }
-  return q;
-}
-
-// lower rotationa part of J
-static array<double, 3> q_from_low_J(const Eigen::Matrix<double, 3, 7>& J) {
-  const int dof = 4;
-  array<double, dof - 1> q;
-  Eigen::Matrix<double, 3, 4> J_old_low = J0_S.block(0, 0, 3, dof);  // [3,dof]
-  for (int i = 0; i < dof - 1; i++) {
-    Eigen::Vector3d s = J.col(i);
-    q[i] = signed_angle(J_old_low.col(i + 1), J.col(i + 1), s);
-    if (i == dof - 2) break;
-    Eigen::Matrix3d R_rot = R_axis_angle(s, q[i]);
-    J_old_low.block(0, i + 1, 3, dof - (i + 1)) =
-        R_rot * J_old_low.block(0, i + 1, 3, dof - (i + 1));
   }
   return q;
 }
@@ -619,8 +620,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     }
     Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
     sol1 = q_from_J(tmp_J);
-    tmp_J.col(1) = -1 * tmp_J.col(1);
-    sol2 = q_from_low_J(tmp_J);
+    sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
     check_limits(qsols[2 * i], 7);
     qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
@@ -757,8 +757,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       Eigen::Matrix<double, 3, 7> tmp_J =
           J_dir(s2, s3, s4, s5, s6, array<double, 3>{ROE[2], ROE[5], ROE[8]});
       sol1 = q_from_J(tmp_J);
-      tmp_J.col(1) = -1 * tmp_J.col(1);
-      sol2 = q_from_low_J(tmp_J);
+      sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
       check_limits(qsols[2 * ind], 7);
@@ -864,8 +863,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
       sol1 = q_from_J(tmp_J);
-      tmp_J.col(1) = -1 * tmp_J.col(1);
-      sol2 = q_from_low_J(tmp_J);
+      sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
       check_limits(qsols[2 * ind], 7);
@@ -1012,8 +1010,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5s[i], s6, s7);
     sol1 = q_from_J(tmp_J);
-    tmp_J.col(1) = -1 * tmp_J.col(1);
-    sol2 = q_from_low_J(tmp_J);
+    sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                  sol1[4], sol1[5], q7s[i]};
     check_limits(qsols[2 * assembled_sols], 7);
@@ -1284,8 +1281,7 @@ static void franka_ik_q7_one_sol(const double q7, const Eigen::Vector3d& i_E_O,
     s2 = {sin(q1_sing), cos(q1_sing), 0};
   Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
   sol1 = q_from_J(tmp_J);
-  tmp_J.col(1) = -1 * tmp_J.col(1);
-  sol2 = q_from_low_J(tmp_J);
+  sol2 = q_from_flipped_shoulder(sol1);
   qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
   check_limits(qsols[2 * ind], 7);
   qsols[2 * ind + 1] = {sol2[0],           sol2[1],           sol2[2],
@@ -1572,8 +1568,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     if (joint_angles) {
       Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
       sol1 = q_from_J(tmp_J);
-      tmp_J.col(1) = -1 * tmp_J.col(1);
-      sol2 = q_from_low_J(tmp_J);
+      sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
       check_limits(qsols[2 * i], 7);
       qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
@@ -1711,8 +1706,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       if (joint_angles) {
         Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
         sol1 = q_from_J(tmp_J);
-        tmp_J.col(1) = -1 * tmp_J.col(1);
-        sol2 = q_from_low_J(tmp_J);
+        sol2 = q_from_flipped_shoulder(sol1);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
         check_limits(qsols[2 * ind], 7);
@@ -1832,8 +1826,7 @@ static unsigned int franka_J_ik_q6_parallel(
       if (joint_angles) {
         Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, s7);
         sol1 = q_from_J(tmp_J);
-        tmp_J.col(1) = -1 * tmp_J.col(1);
-        sol2 = q_from_low_J(tmp_J);
+        sol2 = q_from_flipped_shoulder(sol1);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
         check_limits(qsols[2 * ind], 7);
@@ -1988,8 +1981,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     if (joint_angles) {
       Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5s[i], s6, s7);
       sol1 = q_from_J(tmp_J);
-      tmp_J.col(1) = -1 * tmp_J.col(1);
-      sol2 = q_from_low_J(tmp_J);
+      sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                    sol1[4], sol1[5], q7s[i]};
       check_limits(qsols[2 * assembled_sols], 7);
@@ -2086,8 +2078,7 @@ static void franka_J_ik_q7_one_sol(
   if (joint_angles) {
     Eigen::Matrix<double, 3, 7> tmp_J = J_dir(s2, s3, s4, s5, s6, k_E_O);
     sol1 = q_from_J(tmp_J);
-    tmp_J.col(1) = -1 * tmp_J.col(1);
-    sol2 = q_from_low_J(tmp_J);
+    sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
     check_limits(qsols[2 * ind], 7);
     qsols[2 * ind + 1] = {sol2[0],           sol2[1],
