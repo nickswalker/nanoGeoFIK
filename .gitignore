@@ -1,0 +1,20 @@
+# Build artifacts and binaries
+*.o
+*.so
+*.a
+bin/
+build/
+
+# Benchmarks and performance scratch
+bench/
+benchmark_*
+.perfwork/
+*.pdf
+
+# Witness search harnesses and visualization tools
+find_*
+visualize_*
+
+# IDE and editor files
+.idea/
+.vscode/
