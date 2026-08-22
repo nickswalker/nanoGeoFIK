@@ -673,13 +673,6 @@ static Eigen::Matrix4d T_rot_z(const double theta, const double px = 0.0,
   return T;
 }
 
-static Eigen::Matrix<double, 6, 6> Adj_trans(const double x, const double y,
-                                             const double z) {
-  Eigen::Matrix<double, 6, 6> Adj = Eigen::Matrix<double, 6, 6>::Identity();
-  Adj.block<3, 3>(3, 0) << 0, -z, y, z, 0, -x, -y, x, 0;
-  return Adj;
-}
-
 static void get_frame_transforms(array<Eigen::Matrix4d, 9>& Ti,
                                  const array<double, 7>& q) {
   // gets all the transformation matrices of adjascent frames for joint angles q
@@ -704,33 +697,64 @@ static unsigned int ee_number(const char ee) {
   return 9;
 }
 
+static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle);
+static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
+                                         const double angle, const int sign);
 array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const char ee) {
   // returns J^T for a given vector of joint angles, q. The end-effector frame
-  // is ee OUTPUT: J^T \in R^(7,6): array<array<double,6>,7> INPUT: q \in R^7,
+  // is ee OUTPUT: J^T \in R^(7,6): array<array<double,6>,7> INPUT: q \in R^7:
   // array<double,7>
   //        ee
-  Eigen::Vector3d s, r, m;
-  unsigned int een = ee_number(ee);
-  unsigned int cols = een >= 7 ? 7 : een;
-  Eigen::Matrix<double, 6, 7> J6d;
-  array<Eigen::Matrix4d, 9> Ti;
-  get_frame_transforms(Ti, q);
-  Eigen::Matrix4d T = Ti[0];  // T01
-  J6d.col(0) << 0, 0, 1, 0, 0, 0;
-  for (unsigned int i = 1; i < een; i++) {
-    T = T * Ti[i];  // T0{i+1} = T0{i}*T{i}{i+1}
-    if (i < 7) {
-      s = T.block<3, 1>(0, 2);
-      r = T.block<3, 1>(0, 3);
-      m = r.cross(s);
-      J6d.col(i) << s[0], s[1], s[2], m[0], m[1], m[2];
-    }
+  //
+  // The chain is propagated by rotating the three
+  // rotation columns directly (the same scheme as franka_flange_fk) instead of
+  // building nine homogeneous matrices and multiplying them sequentially; the
+  // screw axes and origins are snapshotted as each joint frame is reached. The
+  // adjoint transform that shifts the linear rows to the end-effector origin
+  // is applied inline: v' = v + (-p_ee) x omega. Same algebra, no 4x4
+  // products.
+  const unsigned int een = ee_number(ee);
+  const unsigned int cols = een >= 7 ? 7 : een;
+
+  Eigen::Matrix3d R = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d pos(0.0, 0.0, d1);
+  Eigen::Matrix<double, 3, 7> axes;
+  Eigen::Matrix<double, 3, 7> origins;
+  auto snapshot = [&](unsigned int j) {
+    axes.col(j) = R.col(2);
+    origins.col(j) = pos;
+  };
+
+  post_rotate_z(R, q[0]);  // segment 0 -> frame 1
+  snapshot(0);
+  post_rotate_quarter_x_then_z(R, q[1], -1);  // segment 1 -> frame 2
+  snapshot(1);
+  pos -= d3 * R.col(1);
+  post_rotate_quarter_x_then_z(R, q[2], 1);  // segment 2 -> frame 3
+  snapshot(2);
+  pos += a4 * R.col(0);
+  post_rotate_quarter_x_then_z(R, q[3], 1);  // segment 3 -> frame 4
+  snapshot(3);
+  pos += -a5 * R.col(0) + d5 * R.col(1);
+  post_rotate_quarter_x_then_z(R, q[4], -1);  // segment 4 -> frame 5
+  snapshot(4);
+  post_rotate_quarter_x_then_z(R, q[5], 1);  // segment 5 -> frame 6
+  snapshot(5);
+  pos += a7 * R.col(0);
+  post_rotate_quarter_x_then_z(R, q[6], 1);  // segment 6 -> frame 7
+  snapshot(6);
+  if (een >= 8) pos += 0.107 * R.col(2);  // segment 7 (frame 8 / F)
+  if (een >= 9) {                         // segment 8 (E)
+    pos += 0.1034 * R.col(2);
+    post_rotate_z(R, -PI / 4);
   }
-  J6d = Adj_trans(-T(0, 3), -T(1, 3), -T(2, 3)) * J6d;
+
   array<array<double, 6>, 7> Jarr;
-  for (unsigned int i = 0; i < cols; i++)
-    Jarr[i] = {J6d(0, i), J6d(1, i), J6d(2, i),
-               J6d(3, i), J6d(4, i), J6d(5, i)};
+  for (unsigned int i = 0; i < cols; i++) {
+    const Eigen::Vector3d s = axes.col(i);
+    const Eigen::Vector3d m = origins.col(i).cross(s) + (-pos).cross(s);
+    Jarr[i] = {s[0], s[1], s[2], m[0], m[1], m[2]};
+  }
   for (int i = cols; i < 7; i++) Jarr[i] = {0, 0, 0, 0, 0, 0};
   return Jarr;
 }
