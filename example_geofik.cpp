@@ -120,6 +120,20 @@ int main() {
   cout << endl << "duration:" << duration.count() << endl;
   */
 
+  // TEST franka_ik_q5()
+  /*
+  cout << endl << "=======================================================" <<
+  endl; cout << "franka_ik_q5()" << endl; cout <<
+  "=======================================================" << endl; ROE = {
+  -0.2816700856025939,-0.6384672871178022,-0.7162551822898465,-0.9414535335410117,0.0397576872777203,0.3347903381005342,-0.1852760293717735,0.7686213954755363,-0.6122858346862753
+  }; r = { 0.25229707,-0.06111814,0.69137790 }; double q5 =
+  0.9000000000000000; start = high_resolution_clock::now(); nsols =
+  franka_ik_q5(r, ROE, q5, qsols); end = high_resolution_clock::now();
+  print_results(qsols); cout << "Number of solutions found: " << nsols;
+  duration = duration_cast<microseconds>(end - start);
+  cout << endl << "duration:" << duration.count() << endl;
+  */
+
   // TEST franka_J_ik_q7()
   /*
   cout << endl << "=======================================================" <<
@@ -201,6 +215,19 @@ int main() {
   print_results_J(Jsols, qsols, joint_angles);
   cout << "number of solutions found: " << nsols;
   cout << endl << "duration:" << duration.count() << endl;
+  */
+
+  // TEST franka_J_ik_q5()
+  /*
+  cout << endl << "=======================================================" <<
+  endl; cout << "franka_J_ik_q5()" << endl; cout <<
+  "=======================================================" << endl; ROE = {
+  -0.2816700856025939,-0.6384672871178022,-0.7162551822898465,-0.9414535335410117,0.0397576872777203,0.3347903381005342,-0.1852760293717735,0.7686213954755363,-0.6122858346862753
+  }; r = { 0.25229707,-0.06111814,0.69137790 }; double q5 =
+  0.9000000000000000; joint_angles = true;
+  nsols = franka_J_ik_q5(r, ROE, q5, Jsols, qsols, joint_angles, 'E');
+  print_results_J(Jsols, qsols, joint_angles);
+  cout << "number of solutions found: " << nsols << endl;
   */
 
   return 0;

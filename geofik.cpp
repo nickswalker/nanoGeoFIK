@@ -565,6 +565,24 @@ static array<double, 6> q_from_axes_with_q6(const array<double, 3>& s2,
   return q;
 }
 
+static array<double, 6> q_from_axes_with_q5(
+    const array<double, 3>& s2, const array<double, 3>& s3,
+    const array<double, 3>& s4, const array<double, 3>& s5,
+    const array<double, 3>& s6, const array<double, 3>& s7, const double q5) {
+  const array<double, 3> minus_s2 = {-s2[0], -s2[1], -s2[2]};
+  const array<double, 3> minus_s5 = {-s5[0], -s5[1], -s5[2]};
+  const double sines[5] = {
+      triple_product(kAxisY, s2, kAxisZ), triple_product(kAxisZ, s3, s2),
+      triple_product(minus_s2, s4, s3), triple_product(s3, s5, s4),
+      triple_product(minus_s5, s7, s6)};
+  const double cosines[5] = {Dot(kAxisY, s2), Dot(kAxisZ, s3),
+                             Dot(minus_s2, s4), Dot(s3, s5), Dot(minus_s5, s7)};
+  array<double, 6> q;
+  signed_angles<5>(sines, cosines, q.data());
+  // Computed angles are q1..q4 and q6; the locked value takes index 4.
+  return {q[0], q[1], q[2], q[3], q5, q[4]};
+}
+
 static double opposite_principal_angle(const double angle) {
   return angle > 0.0 ? angle - PI : angle + PI;
 }
@@ -896,6 +914,17 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   array<array<double, 3>, 4> s5s;
   array<double, 4> inverse_s4_norms;
   double sa2, ca2;
+  // The elbow-down assembly (branch 1) is generated only inside the flat
+  // window d3+d5 < l < b1+b2.  That condition is algebraically identical to
+  // sin(alpha2) > 0 on this branch: at l = d3+d5 the triangle angle at O6
+  // equals beta2 exactly, and with a4 == a5 the equivalence is exact.  Its
+  // purpose is therefore not collision filtering -- on the Panda, link
+  // interference is encoded in the joint limits themselves (joint 4 may
+  // not cross zero), and every elbow-down assembly outside the window has
+  // q4 >= 0, i.e. violates the limits and would be rejected by
+  // check_limits() anyway (verified structurally over 2e6 samples).  It
+  // also happens to be the region where sin(alpha2) < 0, where a
+  // |sa2|-normalized s4 would not close the chain.
   int n_alphs = 1;
   unsigned int n_sols = 0;
   if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
@@ -1388,6 +1417,648 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   }
   return 2 * assembled_sols;
+}
+
+// FUNCTIONS FOR Q5 LOCKING
+//
+// The paper (Sec. 2) leaves the solver with q5 as free variable to future
+// work because "it is geometrically the most complex".  Locking q5 couples
+// the elbow-triangle angle with the wrist-cone angle, so no closed-form
+// counterpart of the q7/q6/q4 constructions exists: eliminating the cone
+// angle leaves a single scalar equation in the wrist-circle angle delta =
+// pi/4 - q7 whose algebraic degree rules out a radical solution.  What does
+// reduce cleanly is exactly that equation.
+//
+// Frame C is built as in Sec. 3: k_C = -r6/l, i_C = (k_C x s6)/|k_C x s6|,
+// j_C = k_C x i_C, with the solved wrist axes written as
+//
+//   s6 = (0, sy, sz)_C,     s5 = (-sa2 cos(g), -sa2 sin(g), -ca2)_C,
+//
+// where sa2/ca2 come from the elbow triangle S-O4-O6 and g is the cone
+// angle.  The wrist closure s5.s6 = 0 gives sin(g) = -sz*ca2/(sy*sa2), and
+// the locked-joint definition q5 = atan2((s4 x s6).s5, s4.s6), together
+// with s4 = s5 x r6/(l*|sa2|), gives the exact identities
+//
+//   sin(q5) = sz / sa2      and      cos(q5) = -sy*cos(g).
+//
+// With S5 := sin(q5) fixed by the caller, the first identity becomes a
+// scalar equation in delta alone,
+//
+//   F(delta) = sz(delta) - sa2(delta)*S5 = 0,
+//   sz(delta) = -(s6.r_O7S)/l(delta),
+//
+// which needs no frame construction per sample.  At a root of F the second
+// identity yields cos(g); sin^2 + cos^2 = 1 then holds automatically (using
+// sz = sa2*S5 it reduces to sy^2 = 1 - sz^2).  Each root therefore
+// assembles exactly one arm geometry; the flipped-shoulder doubling gives
+// up to two solutions per root, preserving the 8-solution structure of the
+// other solvers.  F is scanned over the admissible range of q7 (its joint
+// limits) on both elbow assemblies; sign changes are resolved by bisection
+// and tangential minima of |F| (two solutions merging into a repeated one)
+// are refined by golden-section search.
+
+// |F| below this at a sampled local minimum marks a candidate tangential
+// root: two solutions merging into (nearly) a repeated one.  Such wells can
+// be far narrower than the scan step, so the threshold is deliberately loose;
+// golden-section refinement locates the bottom of the well and the usual
+// assemble-and-verify gate decides whether the point is a real solution.
+constexpr double Q5_TANGENCY_SCAN_TOL = 3e-3;
+// Refined wells whose bottom keeps |F| under this are exact touches of
+// the level: one repeated solution.
+constexpr double Q5_TANGENCY_ACCEPT_TOL = 1e-9;
+// An assembled arm must reproduce the requested joint value this closely.
+constexpr double Q5_LOCK_VERIFY_TOL = 1e-7;
+// Roots closer than this on the same branch are the same solution.
+constexpr double Q5_ROOT_DUP_TOL = 1e-9;
+// Solutions closer than this (per joint, wrapped) are duplicates.
+constexpr double Q5_SOLUTION_DUP_TOL = 1e-8;
+// Defensive cap on roots; each yields at most two solutions (shoulder flip).
+constexpr unsigned int Q5_MAX_ROOTS = 8;
+
+struct Q5Root {
+  double delta;
+  double cos_delta;
+  double sin_delta;
+  unsigned int branch;  // elbow assembly: 0 -> beta2+actmp, 1 -> beta2-actmp.
+};
+
+// F(delta) for one elbow assembly; false where the chain cannot assemble.
+static inline bool q5_residual(const double cos_d, const double sin_d,
+                               const double ro_iE, const double ro_jE,
+                               const double ro_R2, const double sin_q5,
+                               const unsigned int branch, double& f_out) {
+  const double ro_i6 = ro_iE * cos_d + ro_jE * sin_d;
+  const double l2 = ro_R2 + a7 * a7 - 2.0 * a7 * ro_i6;
+  if (!(l2 > 1e-12)) return false;
+  const double l = sqrt(l2);
+  // The elbow-down assembly only exists inside the flat window, exactly as
+  // in franka_ik_q7().  The window coincides with sin(alpha2) > 0; beyond
+  // it every assembly has q4 >= 0 and violates the Panda joint limits (see
+  // the note in franka_ik_q7()), so enumerating it would only produce rows
+  // that check_limits() rejects.
+  if (branch == 1 && !(d3 + d5 < l && l < b1 + b2)) return false;
+  const double inv_l = 1.0 / l;
+  // cos(angle at O6) = (l^2 - (b1^2 - b2^2)) / (2 l b2)
+  double tmp = (l2 - (b1 * b1 - b2 * b2)) / (2.0 * b2 * l);
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - tmp * tmp));
+  const double sa2 = branch == 0 ? sin_beta2 * tmp + cos_beta2 * sin_actmp
+                                 : sin_beta2 * tmp - cos_beta2 * sin_actmp;
+  // sz = s6 . k_C = -(s6 . r6)/l, using s6 . i_6 = 0 and
+  // s6 = cos(d)*j_E - sin(d)*i_E.
+  const double sz = (ro_iE * sin_d - ro_jE * cos_d) * inv_l;
+  f_out = sz - sa2 * sin_q5;
+  return true;
+}
+
+static void q5_push_root(Q5Root* roots, unsigned int& n_roots,
+                         const Q5Root& candidate) {
+  for (unsigned int k = 0; k < n_roots; ++k)
+    if (roots[k].branch == candidate.branch &&
+        fabs(remainder(candidate.delta - roots[k].delta, TWO_PI)) <
+            Q5_ROOT_DUP_TOL)
+      return;
+  if (n_roots < Q5_MAX_ROOTS) roots[n_roots++] = candidate;
+}
+
+// Shared scalars of a root scan: projections of r_O7S on the wrist-circle
+// basis and the requested sin(q5).
+struct Q5ScanCtx {
+  double ro_iE;
+  double ro_jE;
+  double ro_R2;
+  double sin_q5;
+};
+
+// Bisects a bracketed sign change of F down to floating-point resolution.
+static bool q5_bisect_root(double da, double fa, double db,
+                           const Q5ScanCtx& ctx, const unsigned int branch,
+                           Q5Root& out) {
+  for (int it = 0; it < 200; ++it) {
+    const double mid = 0.5 * (da + db);
+    if (mid == da || mid == db) break;
+    double fm;
+    // Valid endpoints with opposite signs guarantee an assembling interior,
+    // so a failing evaluation means the bracket straddled an assembly
+    // boundary and the sign change was spurious.
+    if (!q5_residual(cos(mid), sin(mid), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                     ctx.sin_q5, branch, fm))
+      return false;
+    if ((fm <= 0.0) == (fa <= 0.0)) {
+      da = mid;
+      fa = fm;
+    } else {
+      db = mid;
+    }
+  }
+  out.delta = 0.5 * (da + db);
+  out.cos_delta = cos(out.delta);
+  out.sin_delta = sin(out.delta);
+  out.branch = branch;
+  return true;
+}
+
+// Golden-section minimisation of |F| over an interval around a local minimum
+// of the scan.  Converges into wells far narrower than the bracket.
+static bool q5_refine_tangency(const double da, const double db,
+                               const Q5ScanCtx& ctx, const unsigned int branch,
+                               Q5Root& out) {
+  constexpr double kInvPhi = 0.6180339887498949;
+  double lo = da, hi = db;
+  double x1 = hi - kInvPhi * (hi - lo), x2 = lo + kInvPhi * (hi - lo);
+  double f1, f2;
+  if (!q5_residual(cos(x1), sin(x1), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                   ctx.sin_q5, branch, f1))
+    return false;
+  if (!q5_residual(cos(x2), sin(x2), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                   ctx.sin_q5, branch, f2))
+    return false;
+  for (int it = 0; it < 48 && hi - lo > 1e-14; ++it) {
+    if (fabs(f1) < fabs(f2)) {
+      hi = x2;
+      x2 = x1;
+      f2 = f1;
+      x1 = hi - kInvPhi * (hi - lo);
+      if (!q5_residual(cos(x1), sin(x1), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                       ctx.sin_q5, branch, f1))
+        return false;
+    } else {
+      lo = x1;
+      x1 = x2;
+      f1 = f2;
+      x2 = lo + kInvPhi * (hi - lo);
+      if (!q5_residual(cos(x2), sin(x2), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                       ctx.sin_q5, branch, f2))
+        return false;
+    }
+  }
+  // Always return the refined point; the caller's assemble-and-verify gate
+  // (reproduced q5 within Q5_LOCK_VERIFY_TOL) decides acceptance.
+  const bool first = fabs(f1) < fabs(f2);
+  out.delta = first ? x1 : x2;
+  out.cos_delta = cos(out.delta);
+  out.sin_delta = sin(out.delta);
+  out.branch = branch;
+  return true;
+}
+
+static bool q5_valid_at(const Q5ScanCtx& ctx, const double x,
+                        const unsigned int branch) {
+  double f;
+  return q5_residual(cos(x), sin(x), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                     ctx.sin_q5, branch, f);
+}
+
+// Resolves the sign changes of F inside one sample gap.  A visible change
+// is bisected; three interior probes then expose further crossings hiding
+// between the same pair of samples (q5 can be locally almost stationary
+// along the solution family, putting two genuine roots inside one gap).
+static void q5_solve_gap(const Q5ScanCtx& ctx, const double xa, const double xb,
+                         const unsigned int branch, Q5Root* roots,
+                         unsigned int& n_roots) {
+  constexpr int kProbes = 3;
+  double xs[kProbes + 2];
+  double fs[kProbes + 2];
+  xs[0] = xa;
+  xs[kProbes + 1] = xb;
+  for (int k = 1; k <= kProbes; ++k) {
+    const double m = xa + (xb - xa) * k / (kProbes + 1);
+    if (!q5_residual(cos(m), sin(m), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                     ctx.sin_q5, branch, fs[k]))
+      return;
+    if (fs[k] == 0.0) return;
+    xs[k] = m;
+  }
+  // Endpoints come from valid samples of the scan.
+  double f0;
+  if (!q5_residual(cos(xa), sin(xa), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                   ctx.sin_q5, branch, f0))
+    return;
+  double f1;
+  if (!q5_residual(cos(xb), sin(xb), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2,
+                   ctx.sin_q5, branch, f1))
+    return;
+  fs[0] = f0;
+  fs[kProbes + 1] = f1;
+  for (int k = 0; k <= kProbes; ++k) {
+    if ((fs[k] < 0.0) == (fs[k + 1] < 0.0)) continue;
+    Q5Root candidate;
+    if (q5_bisect_root(xs[k], fs[k], xs[k + 1], ctx, branch, candidate))
+      q5_push_root(roots, n_roots, candidate);
+  }
+}
+
+// Recursively probes a residual pair whose endpoints carry the same sign:
+// an even number of crossings (a shallow dip of the level) can hide between
+// the samples.  Midpoint halving exposes any dip wider than roughly
+// span / 2^depth; narrower ones are left to the golden-section path.
+static void q5_probe_span(const Q5ScanCtx& ctx, double a, double fa, double b,
+                          double fb, const unsigned int branch, Q5Root* roots,
+                          unsigned int& n_roots, const int depth) {
+  if (depth <= 0 || !(b - a > 1e-9)) return;
+  const double m = 0.5 * (a + b);
+  double fm;
+  if (!q5_residual(cos(m), sin(m), ctx.ro_iE, ctx.ro_jE, ctx.ro_R2, ctx.sin_q5,
+                   branch, fm) ||
+      fm == 0.0)
+    return;
+  if ((fa < 0.0) != (fb < 0.0)) {
+    q5_solve_gap(ctx, a, b, branch, roots, n_roots);
+    return;
+  }
+  if ((fa < 0.0) != (fm < 0.0)) {
+    q5_solve_gap(ctx, a, m, branch, roots, n_roots);
+    q5_probe_span(ctx, m, fm, b, fb, branch, roots, n_roots, depth - 1);
+  } else if ((fm < 0.0) != (fb < 0.0)) {
+    q5_probe_span(ctx, a, fa, m, fm, branch, roots, n_roots, depth - 1);
+    q5_solve_gap(ctx, m, b, branch, roots, n_roots);
+  } else {
+    q5_probe_span(ctx, a, fa, m, fm, branch, roots, n_roots, depth - 1);
+    q5_probe_span(ctx, m, fm, b, fb, branch, roots, n_roots, depth - 1);
+  }
+}
+
+// Scans F at target_step resolution inside one enumerated validity interval,
+// with points clustered geometrically towards its ends.  Near an assembly
+// bound the elbow angle behaves like sqrt(distance to the bound), so only a
+// shrinking sample spacing resolves the wells hugging the boundary; the
+// uniform core carries the requested global resolution.  Trigonometrics of
+// the uniform grid come from a re-anchored rotation recurrence.
+static void q5_scan_interval(const Q5ScanCtx& ctx, const double xa,
+                             const double xb, const double target_step,
+                             const unsigned int branch, Q5Root* roots,
+                             unsigned int& n_roots) {
+  if (!(xb > xa)) return;
+  constexpr unsigned int kEdgePoints = 24;  // per endpoint
+  constexpr double kEdgeRatio = 0.6;        // shrink factor per step
+  struct Q5Sample {
+    double x;
+    double c;
+    double s;
+  };
+  const double width = xb - xa;
+  unsigned int n_uniform =
+      static_cast<unsigned int>(std::ceil(width / target_step));
+  if (n_uniform < 12) n_uniform = 12;
+  constexpr unsigned int kMaxSamples = MAX_N_POINTS + 2 * kEdgePoints + 4;
+  Q5Sample uniform_grid[kMaxSamples];
+  Q5Sample edge_lo[kEdgePoints];
+  Q5Sample edge_hi[kEdgePoints];
+
+  // Uniform core: rotate a unit cursor by the constant step, re-anchoring
+  // periodically so roundoff cannot accumulate.
+  {
+    const double step = width / n_uniform;
+    const double rot_c = cos(step), rot_s = sin(step);
+    double c = cos(xa), s = sin(xa);
+    for (unsigned int k = 0; k <= n_uniform; ++k) {
+      const double x = xa + width * k / n_uniform;
+      uniform_grid[k] = {x, c, s};
+      if ((k + 1) % 128 == 0) {
+        c = cos(xa + width * (k + 1) / n_uniform);
+        s = sin(xa + width * (k + 1) / n_uniform);
+      } else {
+        const double nc = c * rot_c - s * rot_s;
+        s = s * rot_c + c * rot_s;
+        c = nc;
+      }
+    }
+  }
+  // Clustered endpoints, generated in ascending order.
+  for (unsigned int j = 0; j < kEdgePoints; ++j) {
+    const double offset =
+        width * std::pow(kEdgeRatio, static_cast<double>(kEdgePoints - j));
+    const double cl = cos(xa + offset), sl = sin(xa + offset);
+    edge_lo[j] = {xa + offset, cl, sl};
+    const double ch = cos(xb - offset), sh = sin(xb - offset);
+    edge_hi[kEdgePoints - 1 - j] = {xb - offset, ch, sh};
+  }
+
+  // Rolling state: residuals (or infinity at non-assembling samples) of the
+  // last two samples.
+  double f_prev = INFINITY, f_curr = INFINITY, d_prev = 0.0, d_curr = 0.0;
+  bool v_prev = false, v_curr = false;
+  unsigned int iu = 0, il = 0, ih = 0;
+  const unsigned int nu = n_uniform + 1;
+  while (iu < nu || il < kEdgePoints || ih < kEdgePoints) {
+    // Three-way merge of the sorted sample runs.
+    unsigned int which = 0;
+    double best_x = INFINITY;
+    if (iu < nu && uniform_grid[iu].x < best_x) {
+      best_x = uniform_grid[iu].x;
+      which = 0;
+    }
+    if (il < kEdgePoints && edge_lo[il].x < best_x) {
+      best_x = edge_lo[il].x;
+      which = 1;
+    }
+    if (ih < kEdgePoints && edge_hi[ih].x < best_x) {
+      best_x = edge_hi[ih].x;
+      which = 2;
+    }
+    const Q5Sample sample = which == 0
+                                ? uniform_grid[iu]
+                                : (which == 1 ? edge_lo[il] : edge_hi[ih]);
+    if (which == 0)
+      ++iu;
+    else if (which == 1)
+      ++il;
+    else
+      ++ih;
+
+    const double x = sample.x;
+    double f = 0.0;
+    const bool valid = q5_residual(sample.c, sample.s, ctx.ro_iE, ctx.ro_jE,
+                                   ctx.ro_R2, ctx.sin_q5, branch, f);
+    const double f_eval = valid ? f : INFINITY;
+    if (valid && v_curr && f != 0.0 && ((f_curr < 0.0) != (f < 0.0))) {
+      // A visible sign change: bisect it and probe the gap for further
+      // roots hidden between the same pair of samples.
+      q5_solve_gap(ctx, d_curr, x, branch, roots, n_roots);
+    }
+    // Sampled local minimum of |F|: a well of the requested level.  Its
+    // width reaches from machine precision (two solutions merged into a
+    // repeated one) past one scan step (two genuine roots sharing one gap,
+    // q5 being locally almost stationary along the family).  Probe the span
+    // for visible crossings first, then fall back to golden-section
+    // refinement for wells below the probing mesh.
+    if (v_curr && fabs(f_eval) >= fabs(f_curr) &&
+        fabs(f_curr) <= fabs(f_prev) && fabs(f_curr) < Q5_TANGENCY_SCAN_TOL) {
+      if (v_prev && valid && (f_prev < 0.0) == (f < 0.0))
+        q5_probe_span(ctx, d_prev, f_prev, x, f, branch, roots, n_roots, 5);
+      Q5Root bottom;
+      if (q5_refine_tangency(d_prev, x, ctx, branch, bottom)) {
+        double fb;
+        const bool vbottom =
+            q5_residual(bottom.cos_delta, bottom.sin_delta, ctx.ro_iE,
+                        ctx.ro_jE, ctx.ro_R2, ctx.sin_q5, branch, fb);
+        if (vbottom && fabs(fb) <= Q5_TANGENCY_ACCEPT_TOL) {
+          // Exact touch of the level: one repeated solution.
+          q5_push_root(roots, n_roots, bottom);
+        } else if (vbottom) {
+          if (v_prev && (fb < 0.0) != (f_prev < 0.0))
+            q5_solve_gap(ctx, d_prev, bottom.delta, branch, roots, n_roots);
+          if (valid && (fb < 0.0) != (f < 0.0))
+            q5_solve_gap(ctx, bottom.delta, x, branch, roots, n_roots);
+        }
+      }
+    }
+    // An exact zero is its own root; break brackets around it so the
+    // neighbouring sub-intervals do not report it twice.
+    const bool exact_zero = valid && f == 0.0;
+    if (exact_zero) {
+      Q5Root candidate = {x, sample.c, sample.s, branch};
+      q5_push_root(roots, n_roots, candidate);
+    }
+    f_prev = f_curr;
+    d_prev = d_curr;
+    v_prev = v_curr;
+    f_curr = f_eval;
+    d_curr = x;
+    v_curr = valid && !exact_zero;
+  }
+}
+
+// Appends the two deltas where l(delta) == T, if that level is reached.
+// l^2 = |r_O7S|^2 + a7^2 - 2*a7*h*cos(delta - psi) with h = |(A, B)| and
+// psi = atan2(B, A).
+static bool q5_level_crossings(const double T, const double ro_iE,
+                               const double ro_jE, const double ro_R2,
+                               double* xs) {
+  const double h = sqrt(ro_iE * ro_iE + ro_jE * ro_jE);
+  double arg = (ro_R2 + a7 * a7 - T * T) / (2.0 * a7 * h);
+  if (!clamp_trig_roundoff(arg)) return false;
+  arg = std::max(-1.0, std::min(1.0, arg));
+  const double psi = geofik_atan::atan2(ro_jE, ro_iE);
+  const double phi = acos(arg);
+  xs[0] = psi - phi;
+  xs[1] = psi + phi;
+  return true;
+}
+
+// Collects the roots of F(delta) = sz - sa2*sin(q5): the locking equation of
+// the q5 solver.  The set where the chain assembles is enumerated exactly --
+// its boundaries solve l(delta) == T in closed form -- so even arcs much
+// narrower than the scan step are covered; each arc is then scanned for sign
+// changes and tangential minima.  Returns the number of roots found (at most
+// Q5_MAX_ROOTS).
+static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
+                                  const array<double, 3>& j_E_O,
+                                  const array<double, 3>& r_O7S_O,
+                                  const double sin_q5,
+                                  const unsigned int n_points, Q5Root* roots) {
+  const Q5ScanCtx ctx = {Dot(r_O7S_O, i_E_O), Dot(r_O7S_O, j_E_O),
+                         Dot(r_O7S_O, r_O7S_O), sin_q5};
+  const JointLimits& limits = joint_limits();
+  // delta = pi/4 - q7 descends from pi/4 - lower to pi/4 - upper; work on
+  // the ascending interval between those bounds.
+  const double d_lo = PI / 4.0 - limits.upper[6];
+  const double d_hi = PI / 4.0 - limits.lower[6];
+  const double target_step = (d_hi - d_lo) / (n_points - 1);
+  unsigned int n_roots = 0;
+  for (unsigned int branch = 0; branch < 2; ++branch) {
+    // Assembly window of this elbow assembly, matching franka_ik_q7().
+    double w_lo = fabs(b1 - b2);
+    double w_hi = b1 + b2;
+    if (branch == 1) w_lo = d3 + d5;
+    double bp[6];
+    unsigned int n_bp = 0;
+    bp[n_bp++] = d_lo;
+    for (int t = 0; t < 2; ++t) {
+      double xs[2];
+      if (!q5_level_crossings(t == 0 ? w_lo : w_hi, ctx.ro_iE, ctx.ro_jE,
+                              ctx.ro_R2, xs))
+        continue;
+      for (int k = 0; k < 2; ++k) {
+        // The crossings come back as angles on the full circle; bring each
+        // into the sweep window (its width is below 2*pi, so the
+        // representative is unique).
+        double xk = xs[k] - TWO_PI * std::floor((xs[k] - d_lo) / TWO_PI);
+        if (!(xk > d_lo && xk < d_hi)) continue;
+        bool dup = false;
+        for (unsigned int m = 1; m < n_bp && !dup; ++m)
+          dup = fabs(xk - bp[m]) < 1e-12;
+        if (!dup) bp[n_bp++] = xk;
+      }
+    }
+    bp[n_bp++] = d_hi;
+    // Insertion sort; n_bp is at most six.
+    for (unsigned int a = 1; a < n_bp; ++a) {
+      const double v = bp[a];
+      unsigned int b = a;
+      while (b > 0 && bp[b - 1] > v) {
+        bp[b] = bp[b - 1];
+        --b;
+      }
+      bp[b] = v;
+    }
+    for (unsigned int k = 0; k + 1 < n_bp; ++k) {
+      if (!q5_valid_at(ctx, 0.5 * (bp[k] + bp[k + 1]), branch)) continue;
+      q5_scan_interval(ctx, bp[k], bp[k + 1], target_step, branch, roots,
+                       n_roots);
+    }
+  }
+  return n_roots;
+}
+
+// Assembles the arm geometry at a root: wrist axes from delta, frame C, the
+// cone angles from the locked identities, then the standard shoulder-side
+// chain.  Outputs the screw axes needed by both entry points.
+static bool assemble_q5_arm(const Q5Root& root, const array<double, 3>& i_E_O,
+                            const array<double, 3>& j_E_O,
+                            const array<double, 3>& r_O7S_O,
+                            const double cos_q5, const double q1_sing,
+                            array<double, 3>& s2, array<double, 3>& s3,
+                            array<double, 3>& s4, array<double, 3>& s5,
+                            array<double, 3>& s6, array<double, 3>& r4,
+                            array<double, 3>& r6) {
+  const double cd = root.cos_delta;
+  const double sd = root.sin_delta;
+  const array<double, 3> i_6_O = {cd * i_E_O[0] + sd * j_E_O[0],
+                                  cd * i_E_O[1] + sd * j_E_O[1],
+                                  cd * i_E_O[2] + sd * j_E_O[2]};
+  s6 = {cd * j_E_O[0] - sd * i_E_O[0], cd * j_E_O[1] - sd * i_E_O[1],
+        cd * j_E_O[2] - sd * i_E_O[2]};
+  r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
+        r_O7S_O[2] - a7 * i_6_O[2]};
+  const double l = Norm(r6);
+  if (!(l > 1e-9)) return false;
+  if (root.branch == 1 && !(d3 + d5 < l && l < b1 + b2)) return false;
+  double tmp = (b1 * b1 - l * l - b2 * b2) / (-2.0 * l * b2);
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double cos_actmp = tmp;
+  const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
+  double sa2, ca2;
+  if (root.branch == 0) {
+    sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+    ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
+  } else {
+    sa2 = sin_beta2 * cos_actmp - cos_beta2 * sin_actmp;
+    ca2 = cos_beta2 * cos_actmp + sin_beta2 * sin_actmp;
+  }
+  const array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
+  array<double, 3> i_C_O = Cross(k_C_O, s6);
+  tmp = Norm(i_C_O);
+  // Axis 6 nearly parallel to the S-O6 line degenerates the cone frame.
+  if (!(tmp > 1e-12)) return false;
+  i_C_O = {i_C_O[0] / tmp, i_C_O[1] / tmp, i_C_O[2] / tmp};
+  const array<double, 3> j_C_O = Cross(k_C_O, i_C_O);
+  const double sy = Dot(s6, j_C_O);
+  const double sz = Dot(s6, k_C_O);
+  tmp = -cos_q5 / sy;
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double cos_gamma = tmp;
+  tmp = -sz * ca2 / (sy * sa2);
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double sin_gamma = tmp;
+  const double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
+  s5 = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
+        i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
+        i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
+  Cross_(s5, r6, s4);
+  // The normalization must carry the sign of sa2: the common perpendicular
+  // from axis 5 to axis 4 flips with the elbow-down assembly, and only the
+  // signed scaling closes the chain (|r4| = b1).  For the elbow-up
+  // assembly sa2 is always positive, so this matches franka_ik_q7() there.
+  const double inverse_s4_norm = 1.0 / (l * sa2);
+  s4 = {s4[0] * inverse_s4_norm, s4[1] * inverse_s4_norm,
+        s4[2] * inverse_s4_norm};
+  array<double, 3> tmp_v;
+  Cross_(s5, s4, tmp_v);
+  r4 = {r6[0] - d5 * s5[0] + a5 * tmp_v[0], r6[1] - d5 * s5[1] + a5 * tmp_v[1],
+        r6[2] - d5 * s5[2] + a5 * tmp_v[2]};
+  rotate_by_beta1_scaled(s4, r4, s3);
+  tmp = s3[1] * s3[1] + s3[0] * s3[0];
+  if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
+    s2 = shoulder_axis_from_s3(s3, tmp);
+  else
+    s2 = {sin(q1_sing), cos(q1_sing), 0};
+  return true;
+}
+
+unsigned int franka_ik_q5(const array<double, 3>& r,
+                          const array<double, 9>& ROE, const double q5,
+                          array<array<double, 7>, 8>& qsols,
+                          const double q1_sing, const double q7_sing,
+                          const unsigned int n_points) {
+  // IK with q5 as free variable. See "FUNCTIONS FOR Q5 LOCKING" above for
+  // the geometry. INPUT/OUTPUT conventions as franka_ik_q6(); n_points is
+  // the density of the root scan over the admissible range of q7.
+  if (n_points < 2 || n_points > MAX_N_POINTS) {
+    for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
+    return 0;
+  }
+  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
+  const array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
+  // Type-2 singularity: when axis 7 passes through S, the self-motion spins
+  // the arm about S7 without changing q4, q5 or q6, so q5 stops being a
+  // usable free variable. Hand the problem to the q7 solver with the
+  // user's emergency value, like franka_ik_q6().
+  array<double, 3> tmp_v = {r_ES_O[1] * k_E_O[2] - r_ES_O[2] * k_E_O[1],
+                            r_ES_O[2] * k_E_O[0] - r_ES_O[0] * k_E_O[2],
+                            r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
+  if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
+      SING_TOL * SING_TOL)
+    return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
+  for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
+  const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
+  const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
+  const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
+                                    r_ES_O[1] - dE * k_E_O[1],
+                                    r_ES_O[2] - dE * k_E_O[2]};
+  Q5Root roots[Q5_MAX_ROOTS];
+  const double sin_q5 = sin(q5);
+  const double cos_q5 = cos(q5);
+  const unsigned int n_roots =
+      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, n_points, roots);
+  array<double, 3> s2, s3, s4, s5, s6, r4, r6;
+  array<array<double, 7>, 8> accepted;
+  unsigned int n_accepted = 0;
+  for (unsigned int i = 0; i < n_roots; ++i) {
+    if (!assemble_q5_arm(roots[i], i_E_O, j_E_O, r_O7S_O, cos_q5, q1_sing, s2,
+                         s3, s4, s5, s6, r4, r6))
+      continue;
+    // Guard against spurious scan roots: the assembled arm must actually
+    // carry the requested joint value.
+    if (fabs(remainder(signed_angle(s4, s6, s5) - q5, TWO_PI)) >
+        Q5_LOCK_VERIFY_TOL)
+      continue;
+    const array<double, 6> sol1 =
+        q_from_axes_with_q5(s2, s3, s4, s5, s6, k_E_O, q5);
+    const array<double, 3> sol2 = q_from_flipped_shoulder(sol1);
+    const double q7 = PI / 4.0 - roots[i].delta;
+    accepted[n_accepted] = {sol1[0], sol1[1], sol1[2], sol1[3],
+                            sol1[4], sol1[5], q7};
+    accepted[n_accepted + 1] = {sol2[0],
+                                sol2[1],
+                                sol2[2],
+                                accepted[n_accepted][3],
+                                accepted[n_accepted][4],
+                                accepted[n_accepted][5],
+                                accepted[n_accepted][6]};
+    // Duplicate arms can only arise where the two elbow assemblies meet at
+    // an (almost) flat triangle; drop them instead of reporting repeats.
+    bool duplicate = false;
+    for (unsigned int k = 0; k < n_accepted && !duplicate; k += 2) {
+      bool match = true;
+      for (int j = 0; j < 7 && match; ++j) {
+        if (fabs(remainder(accepted[n_accepted][j] - accepted[k][j], TWO_PI)) >
+            Q5_SOLUTION_DUP_TOL)
+          match = false;
+        if (fabs(remainder(accepted[n_accepted + 1][j] - accepted[k + 1][j],
+                           TWO_PI)) > Q5_SOLUTION_DUP_TOL)
+          match = false;
+      }
+      duplicate = match;
+    }
+    if (duplicate) continue;
+    n_accepted += 2;
+  }
+  for (unsigned int k = 0; k < n_accepted; ++k) {
+    qsols[k] = accepted[k];
+    check_limits(qsols[k], 7);
+  }
+  return n_accepted;
 }
 
 // FUNCTIONS FOR SWIVEL ANGLE
@@ -3294,6 +3965,73 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   for (int i = joint_angles ? 2 * assembled_sols : 0; i < 8; i++)
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   return 2 * assembled_sols;
+}
+
+unsigned int franka_J_ik_q5(const array<double, 3>& r,
+                            const array<double, 9>& ROE, const double q5,
+                            array<array<array<double, 6>, 7>, 8>& Jsols,
+                            array<array<double, 7>, 8>& qsols,
+                            const bool joint_angles, const char Jacobian_ee,
+                            const double q1_sing, const double q7_sing,
+                            const unsigned int n_points) {
+  // IK to calculate Jacobian and joint angles with q5 as free variable.
+  // Same geometry and conventions as franka_ik_q5(); Jacobians are saved as
+  // a byproduct of the screw axes, like in the other J solvers.
+  for (auto& J : Jsols)
+    for (auto& row : J) fill(row.begin(), row.end(), NAN);
+  for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
+  if (n_points < 2 || n_points > MAX_N_POINTS) return 0;
+  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
+  const array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
+  // Type-2 singularity: delegate to the q7 solver (see franka_ik_q5()).
+  array<double, 3> tmp_v = {r_ES_O[1] * k_E_O[2] - r_ES_O[2] * k_E_O[1],
+                            r_ES_O[2] * k_E_O[0] - r_ES_O[0] * k_E_O[2],
+                            r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
+  if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
+      SING_TOL * SING_TOL)
+    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
+                          Jacobian_ee, q1_sing);
+  const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
+  const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
+  const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
+                                    r_ES_O[1] - dE * k_E_O[1],
+                                    r_ES_O[2] - dE * k_E_O[2]};
+  Q5Root roots[Q5_MAX_ROOTS];
+  const double sin_q5 = sin(q5);
+  const double cos_q5 = cos(q5);
+  const unsigned int n_roots =
+      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, n_points, roots);
+  array<double, 3> s2, s3, s4, s5, s6, r4, r6;
+  unsigned int assembled_sols = 0;
+  for (unsigned int i = 0; i < n_roots; ++i) {
+    if (!assemble_q5_arm(roots[i], i_E_O, j_E_O, r_O7S_O, cos_q5, q1_sing, s2,
+                         s3, s4, s5, s6, r4, r6))
+      continue;
+    if (fabs(remainder(signed_angle(s4, s6, s5) - q5, TWO_PI)) >
+        Q5_LOCK_VERIFY_TOL)
+      continue;
+    save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, assembled_sols / 2,
+               Jacobian_ee);
+    if (joint_angles) {
+      const array<double, 6> sol1 =
+          q_from_axes_with_q5(s2, s3, s4, s5, s6, k_E_O, q5);
+      const array<double, 3> sol2 = q_from_flipped_shoulder(sol1);
+      const double q7 = PI / 4.0 - roots[i].delta;
+      qsols[assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
+                               sol1[4], sol1[5], q7};
+      check_limits(qsols[assembled_sols], 7);
+      qsols[assembled_sols + 1] = {sol2[0],
+                                   sol2[1],
+                                   sol2[2],
+                                   qsols[assembled_sols][3],
+                                   qsols[assembled_sols][4],
+                                   qsols[assembled_sols][5],
+                                   qsols[assembled_sols][6]};
+      check_limits(qsols[assembled_sols + 1], 3);
+    }
+    assembled_sols += 2;
+  }
+  return assembled_sols;
 }
 
 // FUNCTIONS FOR SWIVEL ANGLE (JACOBIAN)

@@ -91,6 +91,28 @@ unsigned int franka_ik_q6(const std::array<double, 3>& r,
                           const double q7_sing = 0);
 
 /**
+ * @brief IK with q5 as free variable.
+ * @param r         position of frame E with respect to frame O.
+ * @param ROE       rotation matrix of frame E with respect to frame O
+ * (row-first format).
+ * @param q5        joint angle of joint 5 (radians)
+ * @param qsols     std::array to store 8 solutions
+ * @param q1_sing   [optional] emergency value of q1 in case of singularity at
+ * shoulder joints (type-1 singularity).
+ * @param q7_sing   [optional] emergency value of q7 in case of singularity of
+ * S7 intersecting S (type-2 singularity).
+ * @param n_points  [optional] number of points to discretise the range of q7
+ * when scanning for the roots of the locking equation.
+ * @return          number of solutions found.
+ */
+unsigned int franka_ik_q5(const std::array<double, 3>& r,
+                          const std::array<double, 9>& ROE, const double q5,
+                          std::array<std::array<double, 7>, 8>& qsols,
+                          const double q1_sing = PI / 2,
+                          const double q7_sing = 0,
+                          const unsigned int n_points = 720);
+
+/**
  * @brief IK with swivel angle as free variable (numerical).
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
@@ -187,6 +209,33 @@ unsigned int franka_J_ik_q6(
     std::array<std::array<double, 7>, 8>& qsols,
     const bool joint_angles = false, const char Jacobian_ee = 'E',
     const double q1_sing = PI / 2, const double q7_sing = 0);
+
+/**
+ * @brief IK to calculate Jacobian and joint angles with q5 as free variable.
+ * @param r             position of frame E with respect to frame O.
+ * @param ROE           rotation matrix of frame E with respect to frame O
+ * (row-first format).
+ * @param q5            joint angle of joint 5 (radians).
+ * @param Jsols         std::array to store 8 solutions for the Jacobians.
+ * @param qsols         std::array to store 8 solutions for the joint angles.
+ * @param joint_angles  [optional] if false only Jacobians are returned.
+ * @param Jacobian_ee   [optional] ee frame of the Jacobian, not the IK ('E',
+ * 'F', '8' or '6').
+ * @param q1_sing       [optional] emergency value of q1 in case of singularity
+ * at shoulder joints (type-1 singularity).
+ * @param q7_sing       [optional] emergency value of q7 in case of singularity
+ * of S7 intersecting S (type-2 singularity).
+ * @param n_points      [optional] number of points to discretise the range of
+ * q7 when scanning for the roots of the locking equation.
+ * @return              number of solutions found.
+ */
+unsigned int franka_J_ik_q5(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double q5, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols,
+    const bool joint_angles = false, const char Jacobian_ee = 'E',
+    const double q1_sing = PI / 2, const double q7_sing = 0,
+    const unsigned int n_points = 720);
 
 /**
  * @brief IK to calculate Jacobian and joint angles with swivel angle as free

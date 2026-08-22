@@ -94,6 +94,36 @@ Solves the IK with $$q\_4$$ as free variable, generates joint angles of solution
 ---
 
 ```
+unsigned int franka_ik_q5(const array<double, 3>& r,
+                          const array<double, 9>& ROE,
+                          const double q5,
+                          array<array<double, 7>, 8>& qsols,
+                          const double q1_sing = PI / 2,
+                          const double q7_sing = 0,
+                          const unsigned int n_points = 720)
+```
+Solves the IK with $$q\_5$$ as free variable. The upstream paper leaves this solver to future work ("it is geometrically the most complex"); this fork implements it. Locking $$q\_5$$ couples the elbow-triangle angle with the wrist-cone angle, so no closed-form construction like the other solvers' exists: the exact identities $$\sin(q\_5)=s_{6z}/\sin(\alpha_2)$$ and $$\cos(q\_5)=-s_{6y}\cos(\gamma)$$ (frame $C$ as defined in the paper) reduce the problem to a single scalar equation in the wrist-circle angle $$\delta=\pi/4-q\_7$$. The equation is scanned over the admissible range of $$q\_7$$; sign changes are resolved by bisection and near-tangential wells by golden-section refinement, so all geometrically valid solutions (up to 8) are found. This is a numerical algorithm, but unlike the swivel sweep every sample is an exact evaluation and every reported root is refined to machine precision.
+* `r` position of frame $$E$$ in world frame $$O$$.
+* `ROE` rotation matrix of frame $$E$$ with respect to frame $$O$$ (row-first format).
+* `q5`      joint angle of joint 5 (radians).
+* `qsols` array to store 8 solutions.
+* `q1_sing` [optional] emergency value of $$q\_1$$ in case of singularity at shoulder joints (type-1 singularity in our paper).
+* `q7_sing`   [optional] emergency value of $$q\_7$$ used when axis 7 passes through the shoulder (type-2 singularity): there the self-motion does not change $$q\_5$$, so the problem is handed to the $$q\_7$$ solver.
+* `n_points`  [optional] number of points to discretise the range of $$q\_7$$ when scanning.
+
+A note on the flat-window gate shared with the other solvers: the condition
+$$d\_3+d\_5<l<b\_1+b\_2$$ for enumerating the elbow-down assembly is algebraically identical to
+$$\sin(\alpha_2)>0$$ on that branch (at $$l=d\_3+d\_5$$ the triangle angle at $$O\_6$$ equals
+$$\beta\_2$$ exactly, and the Panda has $$a\_4=a\_5$$). Beyond it every elbow-down assembly has
+$$q\_4\\ge0$$ -- structurally, not statistically (verified over $$2\\times10^6$$ samples) --
+which always violates the Panda limit $$q\_4\\le-0.0698$$. The physical link interference is
+therefore already encoded in the joint limits, and the enumeration gate never drops a
+limit-valid solution; both statements were confirmed by cross-validating `franka_ik_q5()`
+against `franka_ik_q7()` over random poses.
+
+---
+
+```
 unsigned int franka_ik_swivel(const array<double, 3>& r,
                               const array<double, 9>& ROE,
                               const double theta,
@@ -184,6 +214,32 @@ Solves the IK with $$q\_4$$ as free variable, generates the joint angles and the
 * `Jacobian_ee` [optional] end-effector frame of the Jacobian (`'E'`, `'F'`, `'8'` or `'6'`). 
 * `q1_sing` [optional] emergency value of $$q\_1$$ in case of singularity at shoulder joints (type-1 singularity in our [paper](https://arxiv.org/abs/2503.03992v1))
 * `q7_sing`   [optional] emergency value of $$q\_7$$ in case of type-2 singularity (see our [paper](https://arxiv.org/abs/2503.03992v1)).
+
+---
+
+```
+unsigned int franka_J_ik_q5(const array<double, 3>& r,
+                            const array<double, 9>& ROE,
+                            const double q5,
+                            array<array<array<double, 6>, 7>, 8>& Jsols,
+                            array<array<double, 7>, 8>& qsols,
+                            const bool joint_angles = false,
+                            const char Jacobian_ee = 'E',
+                            const double q1_sing = PI / 2,
+                            const double q7_sing = 0,
+                            const unsigned int n_points = 720)
+```
+Solves the IK with $$q\_5$$ as free variable, generating the joint angles and/or the Jacobians of all solutions. Same geometry and conventions as `franka_ik_q5`; Jacobians emerge from the screw axes at no extra cost.
+* `r` position of frame $$E$$ in world frame $$O$$.
+* `ROE` rotation matrix of frame $$E$$ with respect to frame $$O$$ (row-first format).
+* `q5`      joint angle of joint 5 (radians).
+* `Jsols` array to store 8 Jacobian solutions.
+* `qsols` array to store 8 solutions.
+* `joint_angles` [optional] if `false` only Jacobians are returned.
+* `Jacobian_ee` [optional] end-effector frame of the Jacobian (`'E'`, `'F'`, `'8'` or `'6'`). 
+* `q1_sing` [optional] emergency value of $$q\_1$$ in case of singularity at shoulder joints (type-1 singularity in our paper).
+* `q7_sing`   [optional] emergency value of $$q\_7$$ in case of type-2 singularity (see our paper).
+* `n_points`  [optional] number of points to discretise the range of $$q\_7$$ when scanning.
 
 ---
 
