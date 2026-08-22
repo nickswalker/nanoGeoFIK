@@ -49,6 +49,14 @@ constexpr double inv_b1 = 1.0 / b1;
 constexpr double b2 = 0.39276233271534583;
 // beta1 = arctan(a4/d3)
 constexpr double beta1 = 0.25537561488738186;
+// Exact trigonometric values implied by beta1 = atan(a4 / d3).
+//
+// Beta1 = atan(a4 / d3) is a fixed geometric constant.  Every geometric
+// branch rotates r4 about s4 by this fixed angle, and passing the angle to the
+// general rotate_by_axis_angle made every solve evaluate sincos at run time
+// (the callee is not inlined, so the compiler could not fold it).
+constexpr double sin_beta1 = a4 / b1;
+constexpr double cos_beta1 = d3 / b1;
 // beta2 = arctan(a5/d5)
 constexpr double beta2 = 0.21162680876562978;
 // Exact trigonometric values implied by beta2 = atan(a5 / d5).
@@ -363,6 +371,14 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
   }
 }
 
+static inline array<double, 3> shoulder_axis_from_s3(
+    const array<double, 3>& s3, const double horizontal_sq) {
+  // Horizontal normal to the third joint axis.  One reciprocal square root
+  // instead of evaluating sqrt and dividing twice.
+  const double inverse = 1.0 / sqrt(horizontal_sq);
+  return {-s3[1] * inverse, s3[0] * inverse, 0.0};
+}
+
 static double signed_angle(const array<double, 3>& v1,
                            const array<double, 3>& v2,
                            const array<double, 3>& s) {
@@ -602,17 +618,39 @@ static void advance_wrist_axes(const double step_cos, const double step_sin,
   }
 }
 
-static void rotate_by_axis_angle(const array<double, 3>& s, const double theta,
-                                 const array<double, 3>& v,
-                                 array<double, 3>& res) {
-  const double ct = cos(theta);
-  const double st = sin(theta);
+static inline void rotate_by_sin_cos(const array<double, 3>& s, const double st,
+                                     const double ct, const array<double, 3>& v,
+                                     array<double, 3>& res) {
   const double dot = Dot(s, v);
   const double one_minus_ct_dot = (1.0 - ct) * dot;
   res = {
       ct * v[0] + st * (s[1] * v[2] - s[2] * v[1]) + one_minus_ct_dot * s[0],
       ct * v[1] + st * (s[2] * v[0] - s[0] * v[2]) + one_minus_ct_dot * s[1],
       ct * v[2] + st * (s[0] * v[1] - s[1] * v[0]) + one_minus_ct_dot * s[2]};
+}
+
+// Rotate v about the (unit) axis s by beta1 and scale by 1/b1, which is what
+// every caller of the beta1 rotation actually wants: the unit third joint axis.
+static inline void rotate_by_beta1_scaled(const array<double, 3>& s,
+                                          const array<double, 3>& v,
+                                          array<double, 3>& res) {
+  const double dot = Dot(s, v);
+  const double one_minus_ct_dot = (1.0 - cos_beta1) * dot;
+  res = {(cos_beta1 * v[0] + sin_beta1 * (s[1] * v[2] - s[2] * v[1]) +
+          one_minus_ct_dot * s[0]) *
+             inv_b1,
+         (cos_beta1 * v[1] + sin_beta1 * (s[2] * v[0] - s[0] * v[2]) +
+          one_minus_ct_dot * s[1]) *
+             inv_b1,
+         (cos_beta1 * v[2] + sin_beta1 * (s[0] * v[1] - s[1] * v[0]) +
+          one_minus_ct_dot * s[2]) *
+             inv_b1};
+}
+
+static void rotate_by_axis_angle(const array<double, 3>& s, const double theta,
+                                 const array<double, 3>& v,
+                                 array<double, 3>& res) {
+  rotate_by_sin_cos(s, sin(theta), cos(theta), v, res);
 }
 
 static Eigen::Matrix4d T_rpy(const double r, const double p, const double y,
@@ -869,11 +907,10 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     Cross_(s5, s4, r4);
     r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
           r6[2] - d5 * s5[2] + a5 * r4[2]};
-    rotate_by_axis_angle(s4, beta1, r4, s3);
-    s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+    rotate_by_beta1_scaled(s4, r4, s3);
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
-      s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+      s2 = shoulder_axis_from_s3(s3, tmp);
     } else {
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     }
@@ -1024,11 +1061,10 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       Cross_(s5, s4, r4);
       r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
             r6[2] - d5 * s5[2] + a5 * r4[2]};
-      rotate_by_axis_angle(s4, beta1, r4, s3);
-      s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+      rotate_by_beta1_scaled(s4, r4, s3);
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-        s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+        s2 = shoulder_axis_from_s3(s3, tmp);
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       sol1 = q_from_axes_with_q4(s2, s3, s4, s5, s6,
@@ -1123,7 +1159,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       Cross_(i_4_Q, s5_Q, s4_Q);
       tmp_v = {r_O4Q_Q[0] - r_SQ_Q[0], r_O4Q_Q[1] - r_SQ_Q[1],
                r_O4Q_Q[2] - r_SQ_Q[2]};
-      rotate_by_axis_angle(s4_Q, beta1, tmp_v, s3_Q);
+      rotate_by_sin_cos(s4_Q, sin_beta1, cos_beta1, tmp_v, s3_Q);
       tmp = Norm(s3_Q);
       partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
           s4_Q[1], s5_Q[1], s6_Q[1], s3_Q[2] / tmp, s4_Q[2], s5_Q[2], s6_Q[2];
@@ -1135,7 +1171,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       q7 = geofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-        s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+        s2 = shoulder_axis_from_s3(s3, tmp);
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
@@ -1292,11 +1328,11 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     // r4 is the shoulder-to-joint-4 vector and must have the fixed upper-arm
     // length. Cone roots that violate this invariant are algebraic artifacts.
     if (fabs(tmp - b1) > SING_TOL) continue;
-    rotate_by_axis_angle(s4, beta1, r4, s3);
+    rotate_by_sin_cos(s4, sin_beta1, cos_beta1, r4, s3);
     s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-      s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+      s2 = shoulder_axis_from_s3(s3, tmp);
     else
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     sol1 = q_from_axes_with_q6(s2, s3, s4, s5s[i], s6, q6);
@@ -1571,11 +1607,10 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
   r4 = Cross(s5, s4);
   r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
         r6[2] - d5 * s5[2] + a5 * r4[2]};
-  rotate_by_axis_angle(s4, beta1, r4, s3);
-  s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+  rotate_by_beta1_scaled(s4, r4, s3);
   tmp = s3[1] * s3[1] + s3[0] * s3[0];
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-    s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+    s2 = shoulder_axis_from_s3(s3, tmp);
   else
     s2 = {sin(q1_sing), cos(q1_sing), 0};
   sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
@@ -1916,11 +1951,10 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     Cross_(s5, s4, r4);
     r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
           r6[2] - d5 * s5[2] + a5 * r4[2]};
-    rotate_by_axis_angle(s4, beta1, r4, s3);
-    s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+    rotate_by_beta1_scaled(s4, r4, s3);
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
-      s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+      s2 = shoulder_axis_from_s3(s3, tmp);
     } else {
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     }
@@ -2076,11 +2110,10 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       Cross_(s5, s4, r4);
       r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
             r6[2] - d5 * s5[2] + a5 * r4[2]};
-      rotate_by_axis_angle(s4, beta1, r4, s3);
-      s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+      rotate_by_beta1_scaled(s4, r4, s3);
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-        s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+        s2 = shoulder_axis_from_s3(s3, tmp);
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
@@ -2187,7 +2220,7 @@ static unsigned int franka_J_ik_q6_parallel(
       Cross_(i_4_Q, s5_Q, s4_Q);
       tmp_v = {r_O4Q_Q[0] - r_SQ_Q[0], r_O4Q_Q[1] - r_SQ_Q[1],
                r_O4Q_Q[2] - r_SQ_Q[2]};
-      rotate_by_axis_angle(s4_Q, beta1, tmp_v, s3_Q);
+      rotate_by_sin_cos(s4_Q, sin_beta1, cos_beta1, tmp_v, s3_Q);
       tmp = Norm(s3_Q);
       // s3_Q = {s3_Q[0]/tmp,s3_Q[1]/tmp,s3_Q[2]/tmp};
       partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
@@ -2200,7 +2233,7 @@ static unsigned int franka_J_ik_q6_parallel(
       q7 = geofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-        s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+        s2 = shoulder_axis_from_s3(s3, tmp);
       else
         s2 = {sin(q1_sing), cos(q1_sing), 0};
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
@@ -2360,11 +2393,11 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     // See the joint-angle solver above: reject algebraic roots that cannot
     // assemble the fixed-length upper-arm link.
     if (fabs(tmp - b1) > SING_TOL) continue;
-    rotate_by_axis_angle(s4, beta1, r4, s3);
+    rotate_by_sin_cos(s4, sin_beta1, cos_beta1, r4, s3);
     s3 = {s3[0] / tmp, s3[1] / tmp, s3[2] / tmp};
     tmp = s3[1] * s3[1] + s3[0] * s3[0];
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-      s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+      s2 = shoulder_axis_from_s3(s3, tmp);
     else
       s2 = {sin(q1_sing), cos(q1_sing), 0};
     save_J_sol(s2, s3, s4, s5s[i], s6, s7, r4, r6, r, Jsols, assembled_sols,
@@ -2460,11 +2493,10 @@ static void franka_J_ik_q7_one_sol(
   r4 = Cross(s5, s4);
   r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
         r6[2] - d5 * s5[2] + a5 * r4[2]};
-  rotate_by_axis_angle(s4, beta1, r4, s3);
-  s3 = {s3[0] * inv_b1, s3[1] * inv_b1, s3[2] * inv_b1};
+  rotate_by_beta1_scaled(s4, r4, s3);
   tmp = s3[1] * s3[1] + s3[0] * s3[0];
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-    s2 = {-s3[1] / sqrt(tmp), s3[0] / sqrt(tmp), 0};
+    s2 = shoulder_axis_from_s3(s3, tmp);
   else
     s2 = {sin(q1_sing), cos(q1_sing), 0};
   save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, ind, Jacobian_ee);
