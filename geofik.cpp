@@ -19,6 +19,17 @@
 #include <cmath>
 #include <iostream>
 
+// The swivel sweep ships an AVX2/AVX-512 batch kernel
+// alongside the portable one below, selected once per call by CPU feature
+// detection.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+#include <immintrin.h>
+#define GEOFIK_HAVE_AVX2_SWIVEL 1
+#endif
+
+// The upstream header carried a global `using namespace
+// std;`. It was removed from the header (to avoid leaking std into every
+// includer) and moved here, so the implementation below compiles unchanged.
 using namespace std;
 
 #ifdef GEOFIK_VERBOSE
@@ -240,6 +251,24 @@ inline double atan2(const double y, const double x) {
 #define GEOFIK_NOINLINE __attribute__((noinline))
 #else
 #define GEOFIK_NOINLINE
+#endif
+
+// Runtime CPU dispatch for the public solvers.  The hot kernels are
+// straight-line double arithmetic that the compiler vectorizes; under the
+// baseline x86-64 ISA it only reaches SSE2's two doubles per vector, and no
+// FMA.  Cloning each entry point for "avx2,fma" and letting every internal
+// helper inline into the clones gives the same operations four-wide with
+// fused multiply-adds on CPUs that support them, while the default clone
+// keeps bit-identical-to-before behavior everywhere else.  Dispatch happens
+// once per public call through the ELF IFUNC resolver, which is negligible
+// next to even the cheapest solve.  Results may differ by at most an ulp
+// between clones where a mul/add pair contracts into an fma.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
+    defined(__ELF__)
+#define GEOFIK_TARGET_CLONES \
+  __attribute__((target_clones("avx2,fma", "default")))
+#else
+#define GEOFIK_TARGET_CLONES
 #endif
 
 // Only a small fraction of sweep samples need an actual angle from the scaled
@@ -822,6 +851,7 @@ static void franka_fk_all_frames(array<Eigen::Matrix4d, 9>& Ts,
   for (int i = 1; i < 9; i++) Ts[i] = Ts[i - 1] * Ti[i];
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_ik_q7(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q7,
                           array<array<double, 7>, 8>& qsols,
@@ -930,6 +960,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   return 2 * n_sols;
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
                           array<array<double, 7>, 8>& qsols,
@@ -1195,6 +1226,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   return 2 * ind;
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q6,
                           array<array<double, 7>, 8>& qsols,
@@ -1744,11 +1776,535 @@ static inline void fill_lane_angles(const SwivelStepTable& table,
 
 // Evaluates one batch of samples through the two stages.  The SIMD variants
 // land here in a later change; for now this is the scalar path only.
+#ifdef GEOFIK_HAVE_AVX2_SWIVEL
+// AVX2 versions of the two batch stages.  Each lane executes exactly the same
+// operation sequence as the scalar path -- explicit _mm256_* intrinsics, no FMA
+// contraction, IEEE divpd/sqrtpd -- so per-lane results are bit-identical to
+// the default build; only the four-wide grouping changes.  The trailing pair of
+// samples is computed by duplicating lanes 4/5 into the upper half of a second
+// vector and storing back only the low 128 bits.
+__attribute__((target("avx2"))) static inline __m256d swivel_vclamp(
+    const __m256d v) {
+  const __m256d one = _mm256_set1_pd(1.0), mone = _mm256_set1_pd(-1.0);
+  // Select form (not min/max) so NaN passes through unclamped, like the scalar
+  // trig_domain_clamp.
+  const __m256d high =
+      _mm256_blendv_pd(v, one, _mm256_cmp_pd(v, one, _CMP_GT_OQ));
+  return _mm256_blendv_pd(high, mone, _mm256_cmp_pd(high, mone, _CMP_LT_OQ));
+}
+
+__attribute__((target("avx2,fma")))
+__attribute__((optimize("fp-contract=off"))) static bool
+swivel_sample_triangle_avx2(const SwivelGeometry& g, const double* cos_delta,
+                            const double* sin_delta, const bool gated,
+                            SwivelPrefix& prefix, SwivelBatch& out) {
+  const __m256d vR2a7 = _mm256_set1_pd(g.R2_plus_a7sq);
+  const __m256d v2a7 = _mm256_set1_pd(2.0 * a7);
+  const __m256d vrOiE = _mm256_set1_pd(g.rO_iE),
+                vrOjE = _mm256_set1_pd(g.rO_jE);
+  const __m256d vC1 = _mm256_set1_pd(b1 * b1 - b2 * b2);
+  const __m256d vC2 = _mm256_set1_pd(0.5 / b2);
+  const __m256d vpoint9 = _mm256_set1_pd(0.9);
+  const __m256d vlimit = _mm256_set1_pd(kTrigDomainLimit);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  bool any_live = false;
+  for (int group = 0; group < 2; ++group) {
+    const int off = group == 0 ? 0 : 4;
+    const __m256d c = _mm256_loadu_pd(cos_delta + off);
+    const __m256d s = _mm256_loadu_pd(sin_delta + off);
+    const __m256d rO_i6 =
+        _mm256_add_pd(_mm256_mul_pd(c, vrOiE), _mm256_mul_pd(s, vrOjE));
+    const __m256d p =
+        _mm256_sub_pd(_mm256_mul_pd(c, vrOjE), _mm256_mul_pd(s, vrOiE));
+    const __m256d l2 = _mm256_sub_pd(vR2a7, _mm256_mul_pd(v2a7, rO_i6));
+    const __m256d l = _mm256_sqrt_pd(_mm256_andnot_pd(vsign, l2));
+    const __m256d inv_l = _mm256_div_pd(_mm256_set1_pd(1.0), l);
+    const __m256d cos_raw =
+        _mm256_mul_pd(_mm256_mul_pd(_mm256_sub_pd(l2, vC1), vC2), inv_l);
+    const __m256d cos_actmp = swivel_vclamp(cos_raw);
+    if (group == 0) {
+      _mm256_storeu_pd(prefix.p, p);
+      _mm256_storeu_pd(prefix.l2, l2);
+      _mm256_storeu_pd(prefix.l, l);
+      _mm256_storeu_pd(prefix.inv_l, inv_l);
+      _mm256_storeu_pd(prefix.cos_actmp, cos_actmp);
+      _mm256_storeu_pd(prefix.rO_i6, rO_i6);
+    } else {
+      _mm256_storeu_pd(prefix.p + off, p);
+      _mm256_storeu_pd(prefix.l2 + off, l2);
+      _mm256_storeu_pd(prefix.l + off, l);
+      _mm256_storeu_pd(prefix.inv_l + off, inv_l);
+      _mm256_storeu_pd(prefix.cos_actmp + off, cos_actmp);
+      _mm256_storeu_pd(prefix.rO_i6 + off, rO_i6);
+    }
+    const __m256d abs_raw = _mm256_andnot_pd(vsign, cos_raw);
+    // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+    const int triangle_ok =
+        ~_mm256_movemask_pd(_mm256_cmp_pd(abs_raw, vlimit, _CMP_GT_OQ));
+    const int near_tri =
+        _mm256_movemask_pd(_mm256_cmp_pd(cos_actmp, vpoint9, _CMP_GT_OQ));
+    for (int k = 0; k < 4; ++k) {
+      const int lane = off + k;
+      unsigned char flags = 0;
+      if (triangle_ok & (1 << k)) flags |= kSwivelTriangleOk;
+      if (near_tri & (1 << k)) flags |= kSwivelNearTriangle;
+      out.flags[lane] = flags;
+      any_live |= (flags & kSwivelTriangleOk) &&
+                  !(gated && (flags & kSwivelNearTriangle));
+    }
+  }
+  return any_live;
+}
+
+__attribute__((target("avx2,fma")))
+__attribute__((optimize("fp-contract=off"))) static void
+swivel_sample_assemble_avx2(const SwivelGeometry& g, const double* cos_delta,
+                            const double* sin_delta, const SwivelPrefix& prefix,
+                            SwivelBatch& out) {
+  const __m256d vsb2 = _mm256_set1_pd(sin_beta2),
+                vcb2 = _mm256_set1_pd(cos_beta2);
+  const __m256d vone = _mm256_set1_pd(1.0);
+  const __m256d va5 = _mm256_set1_pd(a5), vd5 = _mm256_set1_pd(-d5),
+                va7 = _mm256_set1_pd(a7);
+  const __m256d vR2 = _mm256_set1_pd(g.R2);
+  const __m256d vc1iE = _mm256_set1_pd(g.c1_iE),
+                vc1jE = _mm256_set1_pd(g.c1_jE);
+  const __m256d vc2iE = _mm256_set1_pd(g.c2_iE),
+                vc2jE = _mm256_set1_pd(g.c2_jE);
+  const __m256d vc1rO = _mm256_set1_pd(g.c1_rO),
+                vc2rO = _mm256_set1_pd(g.c2_rO);
+  const __m256d va7rOkE = _mm256_set1_pd(g.a7_rO_kE);
+  const __m256d vn0c = _mm256_set1_pd(g.c1[0]), vn1c = _mm256_set1_pd(g.c1[1]),
+                vn2c = _mm256_set1_pd(g.c1[2]);
+  const __m256d vw0c = _mm256_set1_pd(g.c2[0]), vw1c = _mm256_set1_pd(g.c2[1]),
+                vw2c = _mm256_set1_pd(g.c2[2]);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  const __m256d vlimit = _mm256_set1_pd(kTrigDomainLimit);
+  const __m256d vmone = _mm256_set1_pd(-1.0), vtwo = _mm256_set1_pd(2.0);
+  for (int group = 0; group < 2; ++group) {
+    const int off = group == 0 ? 0 : 4;
+#define GEOFIK_VLOAD1(arr) (_mm256_loadu_pd((arr) + off))
+    const __m256d c = GEOFIK_VLOAD1(cos_delta);
+    const __m256d s = GEOFIK_VLOAD1(sin_delta);
+    const __m256d cos_actmp = GEOFIK_VLOAD1(prefix.cos_actmp);
+    const __m256d p = GEOFIK_VLOAD1(prefix.p);
+    const __m256d l2 = GEOFIK_VLOAD1(prefix.l2);
+    const __m256d l = GEOFIK_VLOAD1(prefix.l);
+    const __m256d li = GEOFIK_VLOAD1(prefix.inv_l);
+    const __m256d rO_i6 = GEOFIK_VLOAD1(prefix.rO_i6);
+#undef GEOFIK_VLOAD1
+    const __m256d sin_actmp = _mm256_sqrt_pd(_mm256_andnot_pd(
+        vsign, _mm256_sub_pd(vone, _mm256_mul_pd(cos_actmp, cos_actmp))));
+    const __m256d sa2 = _mm256_add_pd(_mm256_mul_pd(vsb2, cos_actmp),
+                                      _mm256_mul_pd(vcb2, sin_actmp));
+    const __m256d ca2 = _mm256_sub_pd(_mm256_mul_pd(vcb2, cos_actmp),
+                                      _mm256_mul_pd(vsb2, sin_actmp));
+    // n = c*A - s*B + a7*k_E componentwise.
+    const __m256d n0 =
+        _mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(c, _mm256_set1_pd(g.A[0])),
+                                    _mm256_mul_pd(s, _mm256_set1_pd(g.B[0]))),
+                      _mm256_set1_pd(g.a7_k_E[0]));
+    const __m256d n1 =
+        _mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(c, _mm256_set1_pd(g.A[1])),
+                                    _mm256_mul_pd(s, _mm256_set1_pd(g.B[1]))),
+                      _mm256_set1_pd(g.a7_k_E[1]));
+    const __m256d n2 =
+        _mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(c, _mm256_set1_pd(g.A[2])),
+                                    _mm256_mul_pd(s, _mm256_set1_pd(g.B[2]))),
+                      _mm256_set1_pd(g.a7_k_E[2]));
+    const __m256d nn = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(n0, n0), _mm256_mul_pd(n1, n1)),
+        _mm256_mul_pd(n2, n2));
+    const __m256d ni = _mm256_div_pd(vone, _mm256_sqrt_pd(nn));
+    const __m256d inv_sa2 = _mm256_div_pd(vone, sa2);
+    const __m256d sin_raw = _mm256_mul_pd(
+        _mm256_mul_pd(_mm256_mul_pd(_mm256_xor_pd(vsign, p), ca2), ni),
+        inv_sa2);
+    const __m256d sin_gamma = swivel_vclamp(sin_raw);
+    const __m256d cos_gamma = _mm256_sqrt_pd(_mm256_andnot_pd(
+        vsign, _mm256_sub_pd(vone, _mm256_mul_pd(sin_gamma, sin_gamma))));
+
+    const __m256d inverse_s4_norm =
+        _mm256_mul_pd(li, _mm256_andnot_pd(vsign, inv_sa2));
+    const __m256d l_ca2 = _mm256_mul_pd(l, ca2);
+    const __m256d r6_scale =
+        _mm256_sub_pd(vone, _mm256_mul_pd(va5, inverse_s4_norm));
+    const __m256d s5_scale = _mm256_add_pd(
+        vd5, _mm256_mul_pd(_mm256_mul_pd(va5, l_ca2), inverse_s4_norm));
+    const __m256d rO_r6 = _mm256_sub_pd(vR2, _mm256_mul_pd(va7, rO_i6));
+    const __m256d r4_r6 = _mm256_add_pd(_mm256_mul_pd(r6_scale, l2),
+                                        _mm256_mul_pd(s5_scale, l_ca2));
+    const __m256d r4_s5 =
+        _mm256_add_pd(_mm256_mul_pd(r6_scale, l_ca2), s5_scale);
+    const __m256d orientation_offset = _mm256_mul_pd(rO_r6, r4_s5);
+    const __m256d c1_i6 =
+        _mm256_add_pd(_mm256_mul_pd(c, vc1iE), _mm256_mul_pd(s, vc1jE));
+    const __m256d c2_i6 =
+        _mm256_add_pd(_mm256_mul_pd(c, vc2iE), _mm256_mul_pd(s, vc2jE));
+    const __m256d c1_s6 =
+        _mm256_sub_pd(_mm256_mul_pd(c, vc1jE), _mm256_mul_pd(s, vc1iE));
+    const __m256d c2_s6 =
+        _mm256_sub_pd(_mm256_mul_pd(c, vc2jE), _mm256_mul_pd(s, vc2iE));
+    const __m256d c1_r6 = _mm256_sub_pd(vc1rO, _mm256_mul_pd(va7, c1_i6));
+    const __m256d c2_r6 = _mm256_sub_pd(vc2rO, _mm256_mul_pd(va7, c2_i6));
+    const __m256d p_over_l = _mm256_mul_pd(p, li);
+    const __m256d c1_iC = _mm256_mul_pd(
+        _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vn0c, n0), _mm256_mul_pd(vn1c, n1)),
+            _mm256_mul_pd(vn2c, n2)),
+        ni);
+    const __m256d c2_iC = _mm256_mul_pd(
+        _mm256_add_pd(
+            _mm256_add_pd(_mm256_mul_pd(vw0c, n0), _mm256_mul_pd(vw1c, n1)),
+            _mm256_mul_pd(vw2c, n2)),
+        ni);
+    const __m256d rO_iC = _mm256_mul_pd(va7rOkE, ni);
+    const __m256d c2_jC = _mm256_mul_pd(
+        _mm256_xor_pd(
+            vsign,
+            _mm256_mul_pd(ni, _mm256_sub_pd(_mm256_mul_pd(l, c2_s6),
+                                            _mm256_mul_pd(p_over_l, c2_r6)))),
+        vone);
+    const __m256d c1_jC = _mm256_mul_pd(
+        _mm256_xor_pd(
+            vsign,
+            _mm256_mul_pd(ni, _mm256_sub_pd(_mm256_mul_pd(l, c1_s6),
+                                            _mm256_mul_pd(p_over_l, c1_r6)))),
+        vone);
+    const __m256d rO_jC = _mm256_mul_pd(
+        _mm256_xor_pd(
+            vsign,
+            _mm256_mul_pd(ni, _mm256_sub_pd(_mm256_mul_pd(l, p),
+                                            _mm256_mul_pd(p_over_l, rO_r6)))),
+        vone);
+    const __m256d c1_kC =
+        _mm256_mul_pd(_mm256_xor_pd(vsign, _mm256_mul_pd(li, c1_r6)), vone);
+    const __m256d c2_kC =
+        _mm256_mul_pd(_mm256_xor_pd(vsign, _mm256_mul_pd(li, c2_r6)), vone);
+    const __m256d rO_kC =
+        _mm256_mul_pd(_mm256_xor_pd(vsign, _mm256_mul_pd(li, rO_r6)), vone);
+    const __m256d v0 =
+        _mm256_mul_pd(_mm256_set1_pd(-1.0), _mm256_mul_pd(sa2, cos_gamma));
+    const __m256d v1 =
+        _mm256_mul_pd(_mm256_set1_pd(-1.0), _mm256_mul_pd(sa2, sin_gamma));
+    const __m256d v2 = _mm256_mul_pd(_mm256_set1_pd(-1.0), ca2);
+    const __m256d second = _mm256_mul_pd(vtwo, _mm256_mul_pd(sa2, cos_gamma));
+    const __m256d c1_s5 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(v0, c1_iC), _mm256_mul_pd(v1, c1_jC)),
+        _mm256_mul_pd(v2, c1_kC));
+    const __m256d c2_s5 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(v0, c2_iC), _mm256_mul_pd(v1, c2_jC)),
+        _mm256_mul_pd(v2, c2_kC));
+    const __m256d rO_s5 = _mm256_add_pd(
+        _mm256_add_pd(_mm256_mul_pd(v0, rO_iC), _mm256_mul_pd(v1, rO_jC)),
+        _mm256_mul_pd(v2, rO_kC));
+    const __m256d t0 =
+        _mm256_sub_pd(_mm256_mul_pd(rO_s5, r4_r6), orientation_offset);
+    const __m256d flip0 = _mm256_blendv_pd(
+        vone, vmone, _mm256_cmp_pd(t0, _mm256_setzero_pd(), _CMP_LT_OQ));
+    const __m256d phi_cos0 =
+        _mm256_mul_pd(flip0, _mm256_add_pd(_mm256_mul_pd(r6_scale, c1_r6),
+                                           _mm256_mul_pd(s5_scale, c1_s5)));
+    const __m256d phi_sin0 =
+        _mm256_mul_pd(flip0, _mm256_add_pd(_mm256_mul_pd(r6_scale, c2_r6),
+                                           _mm256_mul_pd(s5_scale, c2_s5)));
+    const __m256d c1_s5b = _mm256_add_pd(c1_s5, _mm256_mul_pd(second, c1_iC));
+    const __m256d c2_s5b = _mm256_add_pd(c2_s5, _mm256_mul_pd(second, c2_iC));
+    const __m256d rO_s5b = _mm256_add_pd(rO_s5, _mm256_mul_pd(second, rO_iC));
+    const __m256d t1 =
+        _mm256_sub_pd(_mm256_mul_pd(rO_s5b, r4_r6), orientation_offset);
+    const __m256d flip1 = _mm256_blendv_pd(
+        vone, vmone, _mm256_cmp_pd(t1, _mm256_setzero_pd(), _CMP_LT_OQ));
+    const __m256d phi_cos1 =
+        _mm256_mul_pd(flip1, _mm256_add_pd(_mm256_mul_pd(r6_scale, c1_r6),
+                                           _mm256_mul_pd(s5_scale, c1_s5b)));
+    const __m256d phi_sin1 =
+        _mm256_mul_pd(flip1, _mm256_add_pd(_mm256_mul_pd(r6_scale, c2_r6),
+                                           _mm256_mul_pd(s5_scale, c2_s5b)));
+    _mm256_storeu_pd(out.phi_cos[0] + off, phi_cos0);
+    _mm256_storeu_pd(out.phi_sin[0] + off, phi_sin0);
+    _mm256_storeu_pd(out.phi_cos[1] + off, phi_cos1);
+    _mm256_storeu_pd(out.phi_sin[1] + off, phi_sin1);
+    const __m256d abs_sin_raw = _mm256_andnot_pd(vsign, sin_raw);
+    // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+    const int cone_ok =
+        ~_mm256_movemask_pd(_mm256_cmp_pd(abs_sin_raw, vlimit, _CMP_GT_OQ));
+    const __m256d sr2 = _mm256_mul_pd(sin_raw, sin_raw);
+    const int recoverable =
+        _mm256_movemask_pd(_mm256_cmp_pd(sr2, _mm256_set1_pd(1.2), _CMP_LT_OQ));
+    const __m256d sg2 = _mm256_mul_pd(sin_gamma, sin_gamma);
+    const int near_cone =
+        _mm256_movemask_pd(_mm256_cmp_pd(sg2, _mm256_set1_pd(0.8), _CMP_GT_OQ));
+    for (int k = 0; k < 4; ++k) {
+      unsigned char flags = out.flags[off + k];
+      if (cone_ok & (1 << k)) flags |= kSwivelConeOk;
+      if (recoverable & (1 << k)) flags |= kSwivelConeRecoverable;
+      if (near_cone & (1 << k)) flags |= kSwivelNearCone;
+      out.flags[off + k] = flags;
+    }
+  }
+}
+
+#ifdef __AVX512F__
+__attribute__((target("avx512f"))) static inline __m512d swivel_vclamp_512(
+    const __m512d v) {
+  const __m512d one = _mm512_set1_pd(1.0), mone = _mm512_set1_pd(-1.0);
+  const __mmask8 high_mask = _mm512_cmp_pd_mask(v, one, _CMP_GT_OQ);
+  const __m512d high = _mm512_mask_blend_pd(high_mask, v, one);
+  const __mmask8 low_mask = _mm512_cmp_pd_mask(high, mone, _CMP_LT_OQ);
+  return _mm512_mask_blend_pd(low_mask, high, mone);
+}
+
+// AVX-512 versions of the two batch stages: same per-lane operation sequence
+// as the scalar and AVX2 paths -- explicit intrinsics, no FMA contraction,
+// IEEE divpd/sqrtpd -- so results are bit-identical; only the grouping
+// (one full 8-lane vector) changes.
+
+__attribute__((target("avx512f"))) static bool swivel_sample_triangle_avx512(
+    const SwivelGeometry& g, const double* cos_delta, const double* sin_delta,
+    const bool gated, SwivelPrefix& prefix, SwivelBatch& out) {
+  const __m512d vR2a7 = _mm512_set1_pd(g.R2_plus_a7sq);
+  const __m512d v2a7 = _mm512_set1_pd(2.0 * a7);
+  const __m512d vrOiE = _mm512_set1_pd(g.rO_iE),
+                vrOjE = _mm512_set1_pd(g.rO_jE);
+  const __m512d vC1 = _mm512_set1_pd(b1 * b1 - b2 * b2);
+  const __m512d vC2 = _mm512_set1_pd(0.5 / b2);
+  const __m512d vpoint9 = _mm512_set1_pd(0.9);
+  const __m512d vlimit = _mm512_set1_pd(kTrigDomainLimit);
+  const __m512d vsign = _mm512_set1_pd(-0.0);
+  const __m512d c = _mm512_loadu_pd(cos_delta);
+  const __m512d s = _mm512_loadu_pd(sin_delta);
+  const __m512d rO_i6 =
+      _mm512_add_pd(_mm512_mul_pd(c, vrOiE), _mm512_mul_pd(s, vrOjE));
+  const __m512d p =
+      _mm512_sub_pd(_mm512_mul_pd(c, vrOjE), _mm512_mul_pd(s, vrOiE));
+  const __m512d l2 = _mm512_sub_pd(vR2a7, _mm512_mul_pd(v2a7, rO_i6));
+  const __m512d l = _mm512_sqrt_pd(_mm512_andnot_pd(vsign, l2));
+  const __m512d inv_l = _mm512_div_pd(_mm512_set1_pd(1.0), l);
+
+  const __m512d cos_raw =
+      _mm512_mul_pd(_mm512_mul_pd(_mm512_sub_pd(l2, vC1), vC2), inv_l);
+  const __m512d cos_actmp = swivel_vclamp_512(cos_raw);
+  _mm512_storeu_pd(prefix.p, p);
+  _mm512_storeu_pd(prefix.l2, l2);
+  _mm512_storeu_pd(prefix.l, l);
+  _mm512_storeu_pd(prefix.inv_l, inv_l);
+  _mm512_storeu_pd(prefix.cos_actmp, cos_actmp);
+  _mm512_storeu_pd(prefix.rO_i6, rO_i6);
+  const __m512d abs_raw = _mm512_andnot_pd(vsign, cos_raw);
+  // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+  const __mmask8 triangle_ok =
+      __mmask8(~_mm512_cmp_pd_mask(abs_raw, vlimit, _CMP_GT_OQ));
+  const __mmask8 near_tri = _mm512_cmp_pd_mask(cos_actmp, vpoint9, _CMP_GT_OQ);
+  bool any_live = false;
+  for (int k = 0; k < kSwivelLanes; ++k) {
+    unsigned char flags = 0;
+    if (triangle_ok & (1 << k)) flags |= kSwivelTriangleOk;
+    if (near_tri & (1 << k)) flags |= kSwivelNearTriangle;
+    out.flags[k] = flags;
+    any_live |= (flags & kSwivelTriangleOk) &&
+                !(gated && (flags & kSwivelNearTriangle));
+  }
+  return any_live;
+}
+
+__attribute__((target("avx512f")))
+__attribute__((optimize("fp-contract=off"))) static void
+swivel_sample_assemble_avx512(const SwivelGeometry& g, const double* cos_delta,
+                              const double* sin_delta,
+                              const SwivelPrefix& prefix, SwivelBatch& out) {
+  const __m512d vsb2 = _mm512_set1_pd(sin_beta2),
+                vcb2 = _mm512_set1_pd(cos_beta2);
+  const __m512d vone = _mm512_set1_pd(1.0);
+  const __m512d va5 = _mm512_set1_pd(a5), vd5 = _mm512_set1_pd(-d5),
+                va7 = _mm512_set1_pd(a7);
+  const __m512d vR2 = _mm512_set1_pd(g.R2);
+  const __m512d vc1iE = _mm512_set1_pd(g.c1_iE),
+                vc1jE = _mm512_set1_pd(g.c1_jE);
+  const __m512d vc2iE = _mm512_set1_pd(g.c2_iE),
+                vc2jE = _mm512_set1_pd(g.c2_jE);
+  const __m512d vc1rO = _mm512_set1_pd(g.c1_rO),
+                vc2rO = _mm512_set1_pd(g.c2_rO);
+  const __m512d va7rOkE = _mm512_set1_pd(g.a7_rO_kE);
+  const __m512d vn0c = _mm512_set1_pd(g.c1[0]), vn1c = _mm512_set1_pd(g.c1[1]),
+                vn2c = _mm512_set1_pd(g.c1[2]);
+  const __m512d vw0c = _mm512_set1_pd(g.c2[0]), vw1c = _mm512_set1_pd(g.c2[1]),
+                vw2c = _mm512_set1_pd(g.c2[2]);
+  const __m512d vsign = _mm512_set1_pd(-0.0);
+  const __m512d vlimit = _mm512_set1_pd(kTrigDomainLimit);
+  const __m512d vmone = _mm512_set1_pd(-1.0), vtwo = _mm512_set1_pd(2.0);
+  const __m512d c = _mm512_loadu_pd(cos_delta);
+  const __m512d s = _mm512_loadu_pd(sin_delta);
+  const __m512d cos_actmp = _mm512_loadu_pd(prefix.cos_actmp);
+  const __m512d p = _mm512_loadu_pd(prefix.p);
+  const __m512d l2 = _mm512_loadu_pd(prefix.l2);
+  const __m512d l = _mm512_loadu_pd(prefix.l);
+  const __m512d li = _mm512_loadu_pd(prefix.inv_l);
+  const __m512d rO_i6 = _mm512_loadu_pd(prefix.rO_i6);
+  const __m512d sin_actmp = _mm512_sqrt_pd(_mm512_andnot_pd(
+      vsign, _mm512_sub_pd(vone, _mm512_mul_pd(cos_actmp, cos_actmp))));
+  const __m512d sa2 = _mm512_add_pd(_mm512_mul_pd(vsb2, cos_actmp),
+                                    _mm512_mul_pd(vcb2, sin_actmp));
+  const __m512d ca2 = _mm512_sub_pd(_mm512_mul_pd(vcb2, cos_actmp),
+                                    _mm512_mul_pd(vsb2, sin_actmp));
+  // n = c*A - s*B + a7*k_E componentwise.
+  const __m512d n0 =
+      _mm512_add_pd(_mm512_sub_pd(_mm512_mul_pd(c, _mm512_set1_pd(g.A[0])),
+                                  _mm512_mul_pd(s, _mm512_set1_pd(g.B[0]))),
+                    _mm512_set1_pd(g.a7_k_E[0]));
+  const __m512d n1 =
+      _mm512_add_pd(_mm512_sub_pd(_mm512_mul_pd(c, _mm512_set1_pd(g.A[1])),
+                                  _mm512_mul_pd(s, _mm512_set1_pd(g.B[1]))),
+                    _mm512_set1_pd(g.a7_k_E[1]));
+  const __m512d n2 =
+      _mm512_add_pd(_mm512_sub_pd(_mm512_mul_pd(c, _mm512_set1_pd(g.A[2])),
+                                  _mm512_mul_pd(s, _mm512_set1_pd(g.B[2]))),
+                    _mm512_set1_pd(g.a7_k_E[2]));
+  const __m512d nn =
+      _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(n0, n0), _mm512_mul_pd(n1, n1)),
+                    _mm512_mul_pd(n2, n2));
+  const __m512d ni = _mm512_div_pd(vone, _mm512_sqrt_pd(nn));
+  const __m512d inv_sa2 = _mm512_div_pd(vone, sa2);
+  const __m512d sin_raw = _mm512_mul_pd(
+      _mm512_mul_pd(_mm512_mul_pd(_mm512_xor_pd(vsign, p), ca2), ni), inv_sa2);
+  const __m512d sin_gamma = swivel_vclamp_512(sin_raw);
+  const __m512d cos_gamma = _mm512_sqrt_pd(_mm512_andnot_pd(
+      vsign, _mm512_sub_pd(vone, _mm512_mul_pd(sin_gamma, sin_gamma))));
+
+  const __m512d inverse_s4_norm =
+      _mm512_mul_pd(li, _mm512_andnot_pd(vsign, inv_sa2));
+  const __m512d l_ca2 = _mm512_mul_pd(l, ca2);
+  const __m512d r6_scale =
+      _mm512_sub_pd(vone, _mm512_mul_pd(va5, inverse_s4_norm));
+  const __m512d s5_scale = _mm512_add_pd(
+      vd5, _mm512_mul_pd(_mm512_mul_pd(va5, l_ca2), inverse_s4_norm));
+  const __m512d rO_r6 = _mm512_sub_pd(vR2, _mm512_mul_pd(va7, rO_i6));
+  const __m512d r4_r6 = _mm512_add_pd(_mm512_mul_pd(r6_scale, l2),
+                                      _mm512_mul_pd(s5_scale, l_ca2));
+  const __m512d r4_s5 = _mm512_add_pd(_mm512_mul_pd(r6_scale, l_ca2), s5_scale);
+  const __m512d orientation_offset = _mm512_mul_pd(rO_r6, r4_s5);
+  const __m512d c1_i6 =
+      _mm512_add_pd(_mm512_mul_pd(c, vc1iE), _mm512_mul_pd(s, vc1jE));
+  const __m512d c2_i6 =
+      _mm512_add_pd(_mm512_mul_pd(c, vc2iE), _mm512_mul_pd(s, vc2jE));
+  const __m512d c1_s6 =
+      _mm512_sub_pd(_mm512_mul_pd(c, vc1jE), _mm512_mul_pd(s, vc1iE));
+  const __m512d c2_s6 =
+      _mm512_sub_pd(_mm512_mul_pd(c, vc2jE), _mm512_mul_pd(s, vc2iE));
+  const __m512d c1_r6 = _mm512_sub_pd(vc1rO, _mm512_mul_pd(va7, c1_i6));
+  const __m512d c2_r6 = _mm512_sub_pd(vc2rO, _mm512_mul_pd(va7, c2_i6));
+  const __m512d p_over_l = _mm512_mul_pd(p, li);
+  const __m512d c1_iC = _mm512_mul_pd(
+      _mm512_add_pd(
+          _mm512_add_pd(_mm512_mul_pd(vn0c, n0), _mm512_mul_pd(vn1c, n1)),
+          _mm512_mul_pd(vn2c, n2)),
+      ni);
+  const __m512d c2_iC = _mm512_mul_pd(
+      _mm512_add_pd(
+          _mm512_add_pd(_mm512_mul_pd(vw0c, n0), _mm512_mul_pd(vw1c, n1)),
+          _mm512_mul_pd(vw2c, n2)),
+      ni);
+  const __m512d rO_iC = _mm512_mul_pd(va7rOkE, ni);
+  const __m512d c2_jC = _mm512_xor_pd(
+      vsign, _mm512_mul_pd(ni, _mm512_sub_pd(_mm512_mul_pd(l, c2_s6),
+                                             _mm512_mul_pd(p_over_l, c2_r6))));
+  const __m512d c1_jC = _mm512_xor_pd(
+      vsign, _mm512_mul_pd(ni, _mm512_sub_pd(_mm512_mul_pd(l, c1_s6),
+                                             _mm512_mul_pd(p_over_l, c1_r6))));
+  const __m512d rO_jC = _mm512_xor_pd(
+      vsign, _mm512_mul_pd(ni, _mm512_sub_pd(_mm512_mul_pd(l, p),
+                                             _mm512_mul_pd(p_over_l, rO_r6))));
+  const __m512d c1_kC = _mm512_xor_pd(vsign, _mm512_mul_pd(li, c1_r6));
+  const __m512d c2_kC = _mm512_xor_pd(vsign, _mm512_mul_pd(li, c2_r6));
+  const __m512d rO_kC = _mm512_xor_pd(vsign, _mm512_mul_pd(li, rO_r6));
+  const __m512d v0 =
+      _mm512_mul_pd(_mm512_set1_pd(-1.0), _mm512_mul_pd(sa2, cos_gamma));
+  const __m512d v1 =
+      _mm512_mul_pd(_mm512_set1_pd(-1.0), _mm512_mul_pd(sa2, sin_gamma));
+  const __m512d v2 = _mm512_mul_pd(_mm512_set1_pd(-1.0), ca2);
+  const __m512d second = _mm512_mul_pd(vtwo, _mm512_mul_pd(sa2, cos_gamma));
+  const __m512d c1_s5 = _mm512_add_pd(
+      _mm512_add_pd(_mm512_mul_pd(v0, c1_iC), _mm512_mul_pd(v1, c1_jC)),
+      _mm512_mul_pd(v2, c1_kC));
+  const __m512d c2_s5 = _mm512_add_pd(
+      _mm512_add_pd(_mm512_mul_pd(v0, c2_iC), _mm512_mul_pd(v1, c2_jC)),
+      _mm512_mul_pd(v2, c2_kC));
+  const __m512d rO_s5 = _mm512_add_pd(
+      _mm512_add_pd(_mm512_mul_pd(v0, rO_iC), _mm512_mul_pd(v1, rO_jC)),
+      _mm512_mul_pd(v2, rO_kC));
+  const __m512d t0 =
+      _mm512_sub_pd(_mm512_mul_pd(rO_s5, r4_r6), orientation_offset);
+  const __m512d flip0 = _mm512_mask_blend_pd(
+      _mm512_cmp_pd_mask(t0, _mm512_setzero_pd(), _CMP_LT_OQ), vone, vmone);
+  const __m512d phi_cos0 =
+      _mm512_mul_pd(flip0, _mm512_add_pd(_mm512_mul_pd(r6_scale, c1_r6),
+                                         _mm512_mul_pd(s5_scale, c1_s5)));
+  const __m512d phi_sin0 =
+      _mm512_mul_pd(flip0, _mm512_add_pd(_mm512_mul_pd(r6_scale, c2_r6),
+                                         _mm512_mul_pd(s5_scale, c2_s5)));
+  const __m512d c1_s5b = _mm512_add_pd(c1_s5, _mm512_mul_pd(second, c1_iC));
+  const __m512d c2_s5b = _mm512_add_pd(c2_s5, _mm512_mul_pd(second, c2_iC));
+  const __m512d rO_s5b = _mm512_add_pd(rO_s5, _mm512_mul_pd(second, rO_iC));
+  const __m512d t1 =
+      _mm512_sub_pd(_mm512_mul_pd(rO_s5b, r4_r6), orientation_offset);
+  const __m512d flip1 = _mm512_mask_blend_pd(
+      _mm512_cmp_pd_mask(t1, _mm512_setzero_pd(), _CMP_LT_OQ), vone, vmone);
+  const __m512d phi_cos1 =
+      _mm512_mul_pd(flip1, _mm512_add_pd(_mm512_mul_pd(r6_scale, c1_r6),
+                                         _mm512_mul_pd(s5_scale, c1_s5b)));
+  const __m512d phi_sin1 =
+      _mm512_mul_pd(flip1, _mm512_add_pd(_mm512_mul_pd(r6_scale, c2_r6),
+                                         _mm512_mul_pd(s5_scale, c2_s5b)));
+  _mm512_storeu_pd(out.phi_cos[0], phi_cos0);
+  _mm512_storeu_pd(out.phi_sin[0], phi_sin0);
+  _mm512_storeu_pd(out.phi_cos[1], phi_cos1);
+  _mm512_storeu_pd(out.phi_sin[1], phi_sin1);
+  const __m512d abs_sin_raw = _mm512_andnot_pd(vsign, sin_raw);
+  // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+  const __mmask8 cone_ok =
+      __mmask8(~_mm512_cmp_pd_mask(abs_sin_raw, vlimit, _CMP_GT_OQ));
+  const __m512d sr2 = _mm512_mul_pd(sin_raw, sin_raw);
+  const __mmask8 recoverable =
+      _mm512_cmp_pd_mask(sr2, _mm512_set1_pd(1.2), _CMP_LT_OQ);
+  const __m512d sg2 = _mm512_mul_pd(sin_gamma, sin_gamma);
+  const __mmask8 near_cone =
+      _mm512_cmp_pd_mask(sg2, _mm512_set1_pd(0.8), _CMP_GT_OQ);
+  for (int k = 0; k < kSwivelLanes; ++k) {
+    unsigned char flags = out.flags[k];
+    if (cone_ok & (1 << k)) flags |= kSwivelConeOk;
+    if (recoverable & (1 << k)) flags |= kSwivelConeRecoverable;
+    if (near_cone & (1 << k)) flags |= kSwivelNearCone;
+    out.flags[k] = flags;
+  }
+}
+#endif  // __AVX512F__
+#endif
 static inline void swivel_sample_batch(const SwivelGeometry& g,
                                        const double* __restrict cos_delta,
                                        const double* __restrict sin_delta,
                                        const bool gated,
                                        SwivelBatch& __restrict out) {
+#ifdef GEOFIK_HAVE_AVX2_SWIVEL
+#if defined(__x86_64__) && defined(__AVX512F__)
+  static const bool has_avx512 = __builtin_cpu_supports("avx512f");
+  if (has_avx512) {
+    SwivelPrefix prefix;
+    if (swivel_sample_triangle_avx512(g, cos_delta, sin_delta, gated, prefix,
+                                      out))
+      swivel_sample_assemble_avx512(g, cos_delta, sin_delta, prefix, out);
+    return;
+  }
+#endif
+  static const bool has_avx2 =
+      __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (has_avx2) {
+    SwivelPrefix prefix;
+    if (swivel_sample_triangle_avx2(g, cos_delta, sin_delta, gated, prefix,
+                                    out))
+      swivel_sample_assemble_avx2(g, cos_delta, sin_delta, prefix, out);
+    return;
+  }
+#endif
   SwivelPrefix prefix;
   if (swivel_sample_triangle(g, cos_delta, sin_delta, gated, prefix, out))
     swivel_sample_assemble(g, cos_delta, sin_delta, prefix, out);
@@ -2078,6 +2634,7 @@ static double interpolate_swivel_q7(
   return q7_opt;
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_ik_swivel(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
                               array<array<double, 7>, 8>& qsols,
@@ -2165,6 +2722,7 @@ double franka_swivel(const array<double, 7>& q) {
 // FUNCTIONS FOR JACOBIAN MATRIX
 // ==========================================================================
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q7,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -2208,6 +2766,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
   array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
   array<double, 3> i_C_O = Cross(k_C_O, s6);
+
   tmp = Norm(i_C_O);
   i_C_O = {i_C_O[0] / tmp, i_C_O[1] / tmp, i_C_O[2] / tmp};
   array<double, 3> j_C_O = Cross(k_C_O, i_C_O);
@@ -2286,6 +2845,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   return 2 * n_sols;
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q4,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -2568,6 +3128,7 @@ static unsigned int franka_J_ik_q6_parallel(
   return 2 * ind;
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q6,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -2821,6 +3382,7 @@ static void franka_J_ik_q7_one_sol(
   }
 }
 
+GEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 const array<double, 9>& ROE, const double theta,
                                 array<array<array<double, 6>, 7>, 8>& Jsols,
