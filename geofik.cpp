@@ -228,33 +228,35 @@ inline double atan2(const double y, const double x) {
 
 }  // namespace geofik_atan
 
-// These were `const` in upstream and hard-coded to the
-// Panda joint limits. They are now mutable and settable via
-// geofik_set_joint_limits so callers can switch to FR3 limits.
-// Defaults remain the Panda values, so behavior is identical to upstream unless
-// the setter is called. q_mid is the per-joint center used by check_limits to
-// pick the 2*pi representative of an angle.
-//
-// They are `thread_local` so each thread carries
-// its own limit configuration; a thread must call geofik_set_joint_limits
-// itself to change its limits. This lets concurrent threads solve safely
-// without locking.
-thread_local array<double, 7> q_low = {-2.8973, -1.7628, -2.8973, -3.0718,
-                                       -2.8973, -0.0175, -2.8973};
-// q_up[1] read 1.762 upstream, a typo for the
-// Panda's 1.7628. It is wrong for anyone
-// reading these defaults. See README.md.
-thread_local array<double, 7> q_up = {2.8973, 1.7628, 2.8973, -0.0698,
-                                      2.8973, 3.7525, 2.8973};
-thread_local array<double, 7> q_mid = {0.0, 0.0,    0.0, -1.5708,
-                                       0.0, 1.8675, 0.0};
+// Every distinct thread_local symbol costs its own TLS resolution, gets a
+// __tls_get_addr call; check_limits runs twice per assembled arm. Merging them
+// makes that one resolution per call instead of three.
+struct JointLimits {
+  array<double, 7> lower;
+  array<double, 7> upper;
+  // Per-joint centre, used by check_limits to pick the 2*pi representative.
+  array<double, 7> middle;
+};
+
+// The object is `thread_local` so each thread carries its own limit
+// configuration; a thread must call geofik_set_joint_limits itself to change
+// its limits. This lets concurrent threads solve safely without locking.
+thread_local JointLimits g_joint_limits = {
+    {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973},
+    {2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973},
+    {0.0, 0.0, 0.0, -1.5708, 0.0, 1.8675, 0.0}};
+
+// Resolve the thread's limits once; callers that need several of them should
+// hold on to the reference rather than touching the thread_local repeatedly.
+static inline const JointLimits& joint_limits() { return g_joint_limits; }
 
 void geofik_set_joint_limits(const array<double, 7>& lower,
                              const array<double, 7>& upper) {
+  JointLimits& limits = g_joint_limits;
   for (int i = 0; i < 7; i++) {
-    q_low[i] = lower[i];
-    q_up[i] = upper[i];
-    q_mid[i] = 0.5 * (lower[i] + upper[i]);
+    limits.lower[i] = lower[i];
+    limits.upper[i] = upper[i];
+    limits.middle[i] = 0.5 * (lower[i] + upper[i]);
   }
 }
 
@@ -436,6 +438,7 @@ static double swivel_error_if_close(const double theta_sin,
 }
 
 static void check_limits(array<double, 7>& q, int n) {
+  const JointLimits& limits = joint_limits();
   for (int i = 0; i < n; i++) {
     // Joint angles reconstructed by q_from_axes come from atan2 and are
     // already in [-pi, pi].  Relative to any normal joint-limit midpoint they
@@ -444,7 +447,7 @@ static void check_limits(array<double, 7>& q, int n) {
     // the general identity as a cold fallback for unusually large values
     // supplied directly as the redundancy parameter (or unusual custom
     // limits), preserving the original behavior for arbitrary inputs.
-    double centered = q[i] - q_mid[i];
+    double centered = q[i] - limits.middle[i];
     if (centered > PI) {
       centered = centered <= 3.0 * PI
                      ? centered - TWO_PI
@@ -454,11 +457,11 @@ static void check_limits(array<double, 7>& q, int n) {
                      ? centered + TWO_PI
                      : geofik_atan::atan2(sin(centered), cos(centered));
     }
-    q[i] = q_mid[i] + centered;
-    if (q[i] < q_low[i])
-      q[i] = q[i] >= q_low[i] - JOINT_LIMIT_TOL ? q_low[i] : NAN;
-    else if (q[i] > q_up[i])
-      q[i] = q[i] <= q_up[i] + JOINT_LIMIT_TOL ? q_up[i] : NAN;
+    q[i] = limits.middle[i] + centered;
+    if (q[i] < limits.lower[i])
+      q[i] = q[i] >= limits.lower[i] - JOINT_LIMIT_TOL ? limits.lower[i] : NAN;
+    else if (q[i] > limits.upper[i])
+      q[i] = q[i] <= limits.upper[i] + JOINT_LIMIT_TOL ? limits.upper[i] : NAN;
   }
 }
 
@@ -1730,7 +1733,9 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   tmp = Norm(r_O7S_O);
   array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
                               r_O7S_O[2] / tmp};
-  double q7_step = (q_up[6] - q_low[6]) / (n_points - 1);
+  const JointLimits& limits = joint_limits();
+  const double q7_low = limits.lower[6];
+  double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
   const array<double, 3> axis_cross_n1 = Cross(u_O7S_O, n1_O);
   const double theta_sin = sin(theta);
   const double theta_cos = cos(theta);
@@ -1744,13 +1749,13 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   const double fine_step_sin = n_fine_search == 0 ? 0.0 : sin(-fine_step);
   array<double, 3> sweep_i_6;
   array<double, 3> sweep_s6;
-  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q_low[6], sweep_i_6, sweep_s6);
+  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low, sweep_i_6, sweep_s6);
 
   // cout << "\nn1_O = " << n1_O[0] << ", " << n1_O[1] << ", " << n1_O[2] <<
   // endl;
 
   for (unsigned int i = 0; i < n_points; i++) {
-    const double q7 = q_low[6] + i * q7_step;
+    const double q7 = q7_low + i * q7_step;
     array<double, 3> sample_i_6 = sweep_i_6;
     array<double, 3> sample_s6 = sweep_s6;
     // cout << "\nq7 = " << q7s[i]*180/PI << endl;
@@ -1764,8 +1769,8 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
       // Re-anchor occasionally so the recurrence cannot accumulate meaningful
       // roundoff over the maximum 1000-point sweep.
       if ((i + 1) % 128 == 0) {
-        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O,
-                           q_low[6] + (i + 1) * q7_step, sweep_i_6, sweep_s6);
+        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low + (i + 1) * q7_step,
+                           sweep_i_6, sweep_s6);
       } else {
         advance_wrist_axes(step_cos, step_sin, sweep_i_6, sweep_s6);
       }
@@ -2529,7 +2534,9 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   const array<double, 3> axis_cross_n1 = Cross(u_O7S_O, n1_O);
   const double theta_sin = sin(theta);
   const double theta_cos = cos(theta);
-  double q7_step = (q_up[6] - q_low[6]) / (n_points - 1);
+  const JointLimits& limits = joint_limits();
+  const double q7_low = limits.lower[6];
+  double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
   array<array<double, 2>, MAX_N_POINTS> SignedErrs;
   array<array<double, 2>, MAX_N_POINTS> q7s;
   const double step_cos = cos(-q7_step);
@@ -2540,9 +2547,9 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   const double fine_step_sin = n_fine_search == 0 ? 0.0 : sin(-fine_step);
   array<double, 3> sweep_i_6;
   array<double, 3> sweep_s6;
-  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q_low[6], sweep_i_6, sweep_s6);
+  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low, sweep_i_6, sweep_s6);
   for (unsigned int i = 0; i < n_points; i++) {
-    const double q7 = q_low[6] + i * q7_step;
+    const double q7 = q7_low + i * q7_step;
     array<double, 3> sample_i_6 = sweep_i_6;
     array<double, 3> sample_s6 = sweep_s6;
     const SwivelSample sample = theta_err_from_q7(
@@ -2553,8 +2560,8 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
     q7s[i] = sample.q7s;
     if (i + 1 < n_points) {
       if ((i + 1) % 128 == 0) {
-        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O,
-                           q_low[6] + (i + 1) * q7_step, sweep_i_6, sweep_s6);
+        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low + (i + 1) * q7_step,
+                           sweep_i_6, sweep_s6);
       } else {
         advance_wrist_axes(step_cos, step_sin, sweep_i_6, sweep_s6);
       }
