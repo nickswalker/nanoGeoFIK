@@ -236,9 +236,24 @@ inline double atan2(const double y, const double x) {
 
 }  // namespace geofik_atan
 
-// Every distinct thread_local symbol costs its own TLS resolution, gets a
-// __tls_get_addr call; check_limits runs twice per assembled arm. Merging them
-// makes that one resolution per call instead of three.
+#if defined(__GNUC__) || defined(__clang__)
+#define GEOFIK_NOINLINE __attribute__((noinline))
+#else
+#define GEOFIK_NOINLINE
+#endif
+
+// Only a small fraction of sweep samples need an actual angle from the scaled
+// error gate below; keep that cold atan2 tail out of the hot sweep loop.
+static GEOFIK_NOINLINE double geofik_swivel_atan2(const double y,
+                                                  const double x) {
+  return geofik_atan::atan2(y, x);
+}
+
+// One thread_local object rather than three arrays.
+// Every distinct thread_local symbol costs its own TLS resolution, which under
+// the general-dynamic model a shared library gets by default is a
+// __tls_get_addr call; check_limits runs twice per assembled arm and touched
+// all three. Merging them makes that one resolution per call instead of three.
 struct JointLimits {
   array<double, 7> lower;
   array<double, 7> upper;
@@ -426,33 +441,6 @@ static inline void signed_angles(const double* sines, const double* cosines,
     angles[i] = geofik_atan::atan2_finish(polynomial[i], octant[i], sines[i]);
 }
 
-static double swivel_error_if_close(const double theta_sin,
-                                    const double theta_cos,
-                                    const array<double, 3>& n1,
-                                    const array<double, 3>& n2,
-                                    const array<double, 3>& axis_cross_n1) {
-  // If phi is the measured swivel, dot(n1,n2) and
-  // dot(cross(n1,n2),axis) are a common positive scale times cos(phi)
-  // and sin(phi).  Rotate that pair by theta to test |theta-phi| against
-  // the acceptance band without normalizing or evaluating atan2.  The exact
-  // signed angle is only needed for the small fraction of accepted samples
-  // used by the interpolation step.
-  const double phi_cos_scaled = Dot(n1, n2);
-  // dot(cross(n1, n2), axis) == dot(n2, cross(axis, n1)).  The
-  // latter vector is invariant across the entire q7 sweep, so callers
-  // precompute it once instead of taking a cross product for both branches of
-  // every sample.
-  const double phi_sin_scaled = Dot(n2, axis_cross_n1);
-  const double error_sin_scaled =
-      theta_sin * phi_cos_scaled - theta_cos * phi_sin_scaled;
-  const double error_cos_scaled =
-      theta_cos * phi_cos_scaled + theta_sin * phi_sin_scaled;
-  if (error_cos_scaled <= 0.0 ||
-      fabs(error_sin_scaled) >= TAN_ERR_THRESH * error_cos_scaled)
-    return copysign(1e15, error_sin_scaled);
-  return geofik_atan::atan2(error_sin_scaled, error_cos_scaled);
-}
-
 static void check_limits(array<double, 7>& q, int n) {
   const JointLimits& limits = joint_limits();
   for (int i = 0; i < n; i++) {
@@ -605,16 +593,6 @@ static void wrist_axes_from_q7(const array<double, 3>& i_E_O,
   for (int component = 0; component < 3; ++component) {
     i_6_O[component] = c * i_E_O[component] + s * j_E_O[component];
     s6[component] = c * j_E_O[component] - s * i_E_O[component];
-  }
-}
-
-static void advance_wrist_axes(const double step_cos, const double step_sin,
-                               array<double, 3>& i_6_O, array<double, 3>& s6) {
-  for (int component = 0; component < 3; ++component) {
-    const double old_i = i_6_O[component];
-    const double old_s = s6[component];
-    i_6_O[component] = step_cos * old_i + step_sin * old_s;
-    s6[component] = step_cos * old_s - step_sin * old_i;
   }
 }
 
@@ -1382,80 +1360,214 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 
 // FUNCTIONS FOR SWIVEL ANGLE
 
+// The q7 sweep is rewritten around the observation
+// that every quantity it needs from a sample is a scalar, and that each of
+// those scalars is an affine function of (cos(delta), sin(delta)) with
+// delta = pi/4 - q7.  The upstream construction evaluated the full 3-D build
+// per sample -- i_6 and s_6, r_6, a normalized frame-C triad, two cone
+// branches assembled as vectors, then cross and dot products per branch --
+// which cost nine divisions, four square roots and a dozen vector temporaries
+// for two numbers.
+//
+// The reduction uses:
+//
+//   i_6 = c*i_E + s*j_E,  s_6 = c*j_E - s*i_E,  r_6 = r_O7S - a7*i_6
+//   l^2 = |r_O7S|^2 + a7^2 - 2*a7*(r_O7S . i_6)        (i_6 . i_6 = 1)
+//   r_6 . s_6 = r_O7S . s_6                            (i_6 . s_6 = 0)
+//   s_6 x r_6 = c*(j_E x r_O7S) - s*(i_E x r_O7S) + a7*k_E
+//   |s_5 x r_6| = l*|sin(alpha2)|,  s_5 . r_6 = l*cos(alpha2)
+//   r_4 = P*r_6 + Q*s_5   with P, Q independent of the cone branch
+//
+// and, for the swivel error itself, that the two scaled trig terms the error
+// gate needs are linear in r_4:
+//
+//   n_1 . (r_O7S x r_4)             = (n_1 x r_O7S) . r_4
+//   (r_O7S x r_4) . (u_O7S x n_1)   = ((u_O7S x n_1) x r_O7S) . r_4
+//
+// so the two constant vectors c1 and c2 below replace forming the plane normal
+// n_2 at all.  The branch orientation test likewise collapses via
+// Binet-Cauchy: (r_O7S x r_4) . (s_5 x r_6) =
+// (r_O7S . s_5)(r_4 . r_6) - (r_O7S . r_6)(r_4 . s_5), whose last three
+// factors do not depend on the branch.
+struct SwivelGeometry {
+  array<double, 3> r_O7S_O;
+  array<double, 3> c1;  // n1_O x r_O7S_O
+  array<double, 3> c2;  // (u_O7S_O x n1_O) x r_O7S_O
+  array<double, 3> A;   // j_E_O x r_O7S_O
+  array<double, 3> B;   // i_E_O x r_O7S_O
+  array<double, 3> a7_k_E;
+  double R2;            // |r_O7S_O|^2
+  double R2_plus_a7sq;  // |r_O7S_O|^2 + a7^2
+  double a7_rO_kE;      // r_O7S_O . (s6 x r6), which is a7 * (r_O7S_O . k_E)
+  double rO_iE, rO_jE;
+  double c1_iE, c1_jE, c1_rO;
+  double c2_iE, c2_jE, c2_rO;
+  double theta_sin, theta_cos;
+};
+
+static SwivelGeometry build_swivel_geometry(const array<double, 3>& i_E_O,
+                                            const array<double, 3>& j_E_O,
+                                            const array<double, 3>& n1_O,
+                                            const array<double, 3>& u_O7S_O,
+                                            const array<double, 3>& r_O7S_O,
+                                            const double theta) {
+  SwivelGeometry g;
+  g.r_O7S_O = r_O7S_O;
+  g.c1 = Cross(n1_O, r_O7S_O);
+  g.c2 = Cross(Cross(u_O7S_O, n1_O), r_O7S_O);
+  g.A = Cross(j_E_O, r_O7S_O);
+  g.B = Cross(i_E_O, r_O7S_O);
+  const array<double, 3> k_E_O = Cross(i_E_O, j_E_O);
+  g.a7_k_E = {a7 * k_E_O[0], a7 * k_E_O[1], a7 * k_E_O[2]};
+  g.R2 = Dot(r_O7S_O, r_O7S_O);
+  g.R2_plus_a7sq = g.R2 + a7 * a7;
+  g.a7_rO_kE = a7 * Dot(r_O7S_O, k_E_O);
+  g.rO_iE = Dot(r_O7S_O, i_E_O);
+  g.rO_jE = Dot(r_O7S_O, j_E_O);
+  g.c1_iE = Dot(g.c1, i_E_O);
+  g.c1_jE = Dot(g.c1, j_E_O);
+  g.c1_rO = Dot(g.c1, r_O7S_O);
+  g.c2_iE = Dot(g.c2, i_E_O);
+  g.c2_jE = Dot(g.c2, j_E_O);
+  g.c2_rO = Dot(g.c2, r_O7S_O);
+  g.theta_sin = sin(theta);
+  g.theta_cos = cos(theta);
+  return g;
+}
+
+// dot(n1, n2) and dot(cross(n1, n2), u_O7S) are a common positive scale times
+// cos(phi) and sin(phi) for the measured swivel phi.  Rotating that pair by
+// the requested theta tests |theta - phi| against the acceptance band without
+// normalising or evaluating atan2; the exact signed angle is only needed for
+// the small fraction of accepted samples the interpolation step consumes.
+static inline double swivel_error_from_scaled(const double theta_sin,
+                                              const double theta_cos,
+                                              const double phi_cos_scaled,
+                                              const double phi_sin_scaled) {
+  const double error_sin_scaled =
+      theta_sin * phi_cos_scaled - theta_cos * phi_sin_scaled;
+  const double error_cos_scaled =
+      theta_cos * phi_cos_scaled + theta_sin * phi_sin_scaled;
+  if (error_cos_scaled <= 0.0 ||
+      fabs(error_sin_scaled) >= TAN_ERR_THRESH * error_cos_scaled)
+    return copysign(1e15, error_sin_scaled);
+  return geofik_swivel_atan2(error_sin_scaled, error_cos_scaled);
+}
+
 struct SwivelSample {
   array<double, 2> signed_errors;
   array<double, 2> q7s;
 };
 
 static SwivelSample theta_err_from_q7_explore_around_sing(
-    const double q7m, const double theta_sin, const double theta_cos,
-    const array<double, 3>& i_E_O, const array<double, 3>& j_E_O,
-    array<double, 3>& i_6_O, array<double, 3>& s6, const array<double, 3>& n1_O,
-    const array<double, 3>& axis_cross_n1, const array<double, 3>& r_O7S_O,
-    const double q7step, const double fine_step, const double fine_step_cos,
-    const double fine_step_sin) {
-  array<double, 3> r6, k_C_O, i_C_O, j_C_O, s4, r4, n2_O, v;
+    const double q7m, const SwivelGeometry& g, const double q7step,
+    const double fine_step, const double cos_fine, const double sin_fine,
+    const double cos_half, const double sin_half, const double cos_d,
+    const double sin_d) {
   array<double, 2> errs;
   array<double, 2> signed_errs;
-  array<array<double, 3>, 2> s5s;
-  double l, tmp, ry, rz, sa2, ca2;
   array<double, 2> best_q7s = {q7m, q7m};
   array<double, 2> min_errs = {1e15, 1e15};
   array<double, 2> min_signed_errs = {1e15, 1e15};
   const double q7_start = q7m - q7step / 2;
   const double q7_end = q7m + q7step / 2;
-  wrist_axes_from_q7(i_E_O, j_E_O, q7_start, i_6_O, s6);
+  // The caller's (cos_d, sin_d) cursor belongs to q7m; delta = pi/4 - q7 grows
+  // by half a coarse step on the way down to the window start.
+  double c = cos_d * cos_half - sin_d * sin_half;
+  double s = sin_d * cos_half + cos_d * sin_half;
   bool first_sample = true;
   for (double q7j = q7_start; q7j < q7_end; q7j += fine_step) {
-    if (!first_sample)
-      advance_wrist_axes(fine_step_cos, fine_step_sin, i_6_O, s6);
+    if (!first_sample) {
+      // Rotate the cursor by -fine_step in delta.
+      const double nc = c * cos_fine + s * sin_fine;
+      s = s * cos_fine - c * sin_fine;
+      c = nc;
+    }
     first_sample = false;
-    r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
-          r_O7S_O[2] - a7 * i_6_O[2]};
-    l = Norm(r6);
-    tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
+    const double rO_i6 = c * g.rO_iE + s * g.rO_jE;
+    const double p = c * g.rO_jE - s * g.rO_iE;  // r6 . s6
+    const double l2 = g.R2_plus_a7sq - 2.0 * a7 * rO_i6;
+    const double l = sqrt(l2);
+    double tmp = (b1 * b1 - l2 - b2 * b2) / (-2 * l * b2);
     if (!clamp_trig_roundoff(tmp)) continue;
     const double cos_actmp = tmp;
     const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
-    k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
-    i_C_O = Cross(k_C_O, s6);
-    tmp = Norm(i_C_O);
-    i_C_O = {i_C_O[0] / tmp, i_C_O[1] / tmp, i_C_O[2] / tmp};
-    Cross_(k_C_O, i_C_O, j_C_O);
-    ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
-    rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
-    sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
-    ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
-    tmp = -rz * ca2 / (ry * sa2);
+    const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+    const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
+    // n = s6 x r6.  Forming it explicitly keeps |n| free of the cancellation
+    // that l^2 - (r6.s6)^2 would suffer when s6 near-aligns with r6.
+    const double n0 = c * g.A[0] - s * g.B[0] + g.a7_k_E[0];
+    const double n1c = c * g.A[1] - s * g.B[1] + g.a7_k_E[1];
+    const double n2c = c * g.A[2] - s * g.B[2] + g.a7_k_E[2];
+    const double inv_nn = 1.0 / sqrt(n0 * n0 + n1c * n1c + n2c * n2c);
+    // Joint-5 cone: sin(gamma) = -rz*ca2/(ry*sa2) with rz = -(r6.s6)/l and
+    // ry = -|n|/l.
+    tmp = -p * ca2 * inv_nn / sa2;
     if (!clamp_trig_roundoff(tmp)) continue;
     const double sin_gamma = tmp;
     const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
-    v = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
-    s5s[0] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
-              i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
-              i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-    tmp = 2 * sa2 * cos_gamma;
-    s5s[1] = {s5s[0][0] + tmp * i_C_O[0], s5s[0][1] + tmp * i_C_O[1],
-              s5s[0][2] + tmp * i_C_O[2]};
-    for (int i = 0; i < 2; i++) {
-      s4 = Cross(s5s[i], r6);
-      const double inverse_s4_norm = 1.0 / (l * fabs(sa2));
-      // Expand s5 x normalize(s5 x r6).  Since s5 is unit, this is
-      // (s5*dot(s5,r6)-r6)/|s5 x r6|.  The unnormalized s4 is also an
-      // equivalent positive multiple for the orientation-sign test below.
-      const double r6_scale = 1.0 - a5 * inverse_s4_norm;
-      const double s5_scale = -d5 + a5 * l * ca2 * inverse_s4_norm;
-      r4 = {r6_scale * r6[0] + s5_scale * s5s[i][0],
-            r6_scale * r6[1] + s5_scale * s5s[i][1],
-            r6_scale * r6[2] + s5_scale * s5s[i][2]};
-      Cross_(r_O7S_O, r4, n2_O);
-      tmp = Dot(n2_O, s4);
-      if (tmp < 0) n2_O = {-n2_O[0], -n2_O[1], -n2_O[2]};
-      // No longer squared, see theta_err_from_q7.
-      signed_errs[i] = swivel_error_if_close(theta_sin, theta_cos, n1_O, n2_O,
-                                             axis_cross_n1);
-      errs[i] = fabs(signed_errs[i]);
-    }
+    const double inv_l = 1.0 / l;
+    const double inverse_s4_norm = 1.0 / (l * fabs(sa2));
+    const double l_ca2 = l * ca2;  // s5 . r6
+    const double r6_scale = 1.0 - a5 * inverse_s4_norm;
+    const double s5_scale = -d5 + a5 * l_ca2 * inverse_s4_norm;
+
+    // Dot products that do not depend on the cone branch.
+    const double rO_r6 = g.R2 - a7 * rO_i6;
+    const double r4_r6 = r6_scale * l2 + s5_scale * l_ca2;
+    const double r4_s5 = r6_scale * l_ca2 + s5_scale;
+    const double orientation_offset = rO_r6 * r4_s5;
+
+    const double c1_i6 = c * g.c1_iE + s * g.c1_jE;
+    const double c2_i6 = c * g.c2_iE + s * g.c2_jE;
+    const double c1_s6 = c * g.c1_jE - s * g.c1_iE;
+    const double c2_s6 = c * g.c2_jE - s * g.c2_iE;
+    const double c1_r6 = g.c1_rO - a7 * c1_i6;
+    const double c2_r6 = g.c2_rO - a7 * c2_i6;
+
+    // Frame-C components.  k_C = -r6/l, i_C = n/|n|, j_C = k_C x i_C, so
+    // w . j_C = -(l*(w . s6) - ((r6.s6)/l)*(w . r6)) / |n|.  For w = r_O7S the
+    // i_C term collapses: r_O7S . n = a7 * (r_O7S . k_E), a sweep constant.
+    const double p_over_l = p * inv_l;
+    const double c1_iC =
+        (g.c1[0] * n0 + g.c1[1] * n1c + g.c1[2] * n2c) * inv_nn;
+    const double c2_iC =
+        (g.c2[0] * n0 + g.c2[1] * n1c + g.c2[2] * n2c) * inv_nn;
+    const double rO_iC = g.a7_rO_kE * inv_nn;
+    const double c1_jC = -inv_nn * (l * c1_s6 - p_over_l * c1_r6);
+    const double c2_jC = -inv_nn * (l * c2_s6 - p_over_l * c2_r6);
+    const double rO_jC = -inv_nn * (l * p - p_over_l * rO_r6);
+    const double c1_kC = -inv_l * c1_r6;
+    const double c2_kC = -inv_l * c2_r6;
+    const double rO_kC = -inv_l * rO_r6;
+
+    const double v0 = -sa2 * cos_gamma;
+    const double v1 = -sa2 * sin_gamma;
+    const double v2 = -ca2;
+    const double second = 2.0 * sa2 * cos_gamma;  // s5[1] = s5[0] + second*i_C
+    const double c1_s5 = v0 * c1_iC + v1 * c1_jC + v2 * c1_kC;
+    const double c2_s5 = v0 * c2_iC + v1 * c2_jC + v2 * c2_kC;
+    const double rO_s5 = v0 * rO_iC + v1 * rO_jC + v2 * rO_kC;
+
+    // Branch 0 is the cone solution as constructed, branch 1 its reflection
+    // across i_C.  Orient the arm-plane normal with the elbow axis: the sign
+    // of (r_O7S x r4) . (s5 x r6), which Binet-Cauchy reduces to the form
+    // below.
+    const double flip0 = rO_s5 * r4_r6 - orientation_offset < 0.0 ? -1.0 : 1.0;
+    signed_errs[0] = swivel_error_from_scaled(
+        g.theta_sin, g.theta_cos, flip0 * (r6_scale * c1_r6 + s5_scale * c1_s5),
+        flip0 * (r6_scale * c2_r6 + s5_scale * c2_s5));
+    errs[0] = fabs(signed_errs[0]);
+    const double c1_s5b = c1_s5 + second * c1_iC;
+    const double c2_s5b = c2_s5 + second * c2_iC;
+    const double rO_s5b = rO_s5 + second * rO_iC;
+    const double flip1 = rO_s5b * r4_r6 - orientation_offset < 0.0 ? -1.0 : 1.0;
+    signed_errs[1] = swivel_error_from_scaled(
+        g.theta_sin, g.theta_cos,
+        flip1 * (r6_scale * c1_r6 + s5_scale * c1_s5b),
+        flip1 * (r6_scale * c2_r6 + s5_scale * c2_s5b));
+    errs[1] = fabs(signed_errs[1]);
+
     for (int i = 0; i < 2; ++i) {
       if (errs[i] < min_errs[i]) {
         best_q7s[i] = q7j;
@@ -1468,106 +1580,97 @@ static SwivelSample theta_err_from_q7_explore_around_sing(
 }
 
 static SwivelSample theta_err_from_q7(
-    const double q7, const double theta_sin, const double theta_cos,
-    const array<double, 3>& i_E_O, const array<double, 3>& j_E_O,
-    array<double, 3>& i_6_O, array<double, 3>& s6, const array<double, 3>& n1_O,
-    const array<double, 3>& axis_cross_n1, const array<double, 3>& r_O7S_O,
-    const double q7step, const double fine_step, const double fine_step_cos,
-    const double fine_step_sin, const unsigned int n_fine,
-    const bool i_6_precomputed = false) {
+    const double q7, const SwivelGeometry& g, const double q7step,
+    const double fine_step, const double cos_fine, const double sin_fine,
+    const double cos_half, const double sin_half, const double cos_d,
+    const double sin_d, const unsigned int n_fine) {
   // Calculates the error in swivel angle given the necessary geometry, q7, and
-  // the desired swivel angle theta NOTATION: u_O7S_O = r_O7S_O/norm(r_O7S_O),
-  // precalculated to improve speed
+  // the desired swivel angle theta.  (cos_d, sin_d) is the sample's
+  // (cos(delta), sin(delta)) with delta = pi/4 - q7.
   array<double, 2> signed_errs;
-  if (!i_6_precomputed) wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
-  // r6 = r_O7S_O - a7 * i_6_O
-  array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
-                         r_O7S_O[2] - a7 * i_6_O[2]};
-  double l = Norm(r6);
-  double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  // cout << "\ttmp at triangle condition = " << tmp << endl;
+  const double rO_i6 = cos_d * g.rO_iE + sin_d * g.rO_jE;
+  const double p = cos_d * g.rO_jE - sin_d * g.rO_iE;  // r6 . s6
+  const double l2 = g.R2_plus_a7sq - 2.0 * a7 * rO_i6;
+  const double l = sqrt(l2);
+  double tmp = (b1 * b1 - l2 - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) return SwivelSample{{1e10, 1e10}, {q7, q7}};
   if (tmp > 0.9 && n_fine > 0) {
-    return theta_err_from_q7_explore_around_sing(
-        q7, theta_sin, theta_cos, i_E_O, j_E_O, i_6_O, s6, n1_O, axis_cross_n1,
-        r_O7S_O, q7step, fine_step, fine_step_cos, fine_step_sin);
+    return theta_err_from_q7_explore_around_sing(q7, g, q7step, fine_step,
+                                                 cos_fine, sin_fine, cos_half,
+                                                 sin_half, cos_d, sin_d);
   }
   const double cos_actmp = tmp;
   const double sin_actmp = sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
-  array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
-  array<double, 3> i_C_O = Cross(k_C_O, s6);
-  tmp = Norm(i_C_O);
-  i_C_O = {i_C_O[0] / tmp, i_C_O[1] / tmp, i_C_O[2] / tmp};
-  array<double, 3> j_C_O;
-  Cross_(k_C_O, i_C_O, j_C_O);
-  double ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
-  double rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
   const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
   const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
-  tmp = -rz * ca2 / (ry * sa2);
-  // cout << "\ttmp at cone condition: " << tmp << endl;
+  const double n0 = cos_d * g.A[0] - sin_d * g.B[0] + g.a7_k_E[0];
+  const double n1c = cos_d * g.A[1] - sin_d * g.B[1] + g.a7_k_E[1];
+  const double n2c = cos_d * g.A[2] - sin_d * g.B[2] + g.a7_k_E[2];
+  const double inv_nn = 1.0 / sqrt(n0 * n0 + n1c * n1c + n2c * n2c);
+  tmp = -p * ca2 * inv_nn / sa2;
   if (!clamp_trig_roundoff(tmp)) {
     if (tmp * tmp < 1.2 && n_fine > 0) {
-      // cout << "\texploring around current value of q7" << endl;
-      //  errs = theta_err_from_q7_explore_around_sing(q7, theta, i_E_O, k_E_O,
-      //  i_6_O, n1_O, r_O7S_O, u_O7S_O, q7step, n_fine);
-      // cout << "\tbest q7 found: " << q7 * 180 / PI << " with errs: " <<
-      // errs[0] << ", " << errs[1] << endl;
-      //  return errs;
-      return theta_err_from_q7_explore_around_sing(
-          q7, theta_sin, theta_cos, i_E_O, j_E_O, i_6_O, s6, n1_O,
-          axis_cross_n1, r_O7S_O, q7step, fine_step, fine_step_cos,
-          fine_step_sin);
+      return theta_err_from_q7_explore_around_sing(q7, g, q7step, fine_step,
+                                                   cos_fine, sin_fine, cos_half,
+                                                   sin_half, cos_d, sin_d);
     } else
       return SwivelSample{{1e15, 1e15}, {q7, q7}};
   }
   if (tmp * tmp > 0.8 && n_fine > 0) {
-    // cout << "\texploring around current value of q7" << endl;
-    //  errs = theta_err_from_q7_explore_around_sing(q7, theta, i_E_O, k_E_O,
-    //  i_6_O, n1_O, r_O7S_O, u_O7S_O, q7step, n_fine);
-    // cout << "\tbest q7 found: " << q7 * 180 / PI << " with errs: " << errs[0]
-    // << ", " << errs[1] <<endl;
-    //  return errs;
-    return theta_err_from_q7_explore_around_sing(
-        q7, theta_sin, theta_cos, i_E_O, j_E_O, i_6_O, s6, n1_O, axis_cross_n1,
-        r_O7S_O, q7step, fine_step, fine_step_cos, fine_step_sin);
+    return theta_err_from_q7_explore_around_sing(q7, g, q7step, fine_step,
+                                                 cos_fine, sin_fine, cos_half,
+                                                 sin_half, cos_d, sin_d);
   }
   const double sin_gamma = tmp;
   const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
-  double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
-  array<array<double, 3>, 2> s5s;
-  s5s[0] = {i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
-            i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
-            i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-  tmp = 2 * sa2 * cos_gamma;
-  s5s[1] = {s5s[0][0] + tmp * i_C_O[0], s5s[0][1] + tmp * i_C_O[1],
-            s5s[0][2] + tmp * i_C_O[2]};
-  array<double, 3> s4, r4, n2_O;
-  for (int i = 0; i < 2; i++) {
-    s4 = Cross(s5s[i], r6);
-    // The Q7 triangle already gives s5 dot r6 = l*cos(alpha2), hence
-    // |s5 x r6| = l*|sin(alpha2)|.  Reuse it instead of taking a square
-    // root independently for both cone branches at every sweep sample.
-    const double inverse_s4_norm = 1.0 / (l * fabs(sa2));
-    const double r6_scale = 1.0 - a5 * inverse_s4_norm;
-    const double s5_scale = -d5 + a5 * l * ca2 * inverse_s4_norm;
-    r4 = {r6_scale * r6[0] + s5_scale * s5s[i][0],
-          r6_scale * r6[1] + s5_scale * s5s[i][1],
-          r6_scale * r6[2] + s5_scale * s5s[i][2]};
-    Cross_(r_O7S_O, r4, n2_O);
-    tmp = Dot(n2_O, s4);
-    if (tmp < 0) n2_O = {-n2_O[0], -n2_O[1], -n2_O[2]};
-    // Upstream squared this. The refinement in
-    // franka_ik_swivel locates the minimum by intersecting the secant lines
-    // through the two samples on each side, which is exact for the V-shaped
-    // |error| profile and degenerates to "midpoint of the two central samples"
-    // for a squared one -- algebraically independent of the error values, so
-    // the refinement bought nothing. Leaving it unsquared makes that
-    // interpolation do its job. ERR_THRESH is expressed as an angle to match.
-    // See README.md.
-    signed_errs[i] =
-        swivel_error_if_close(theta_sin, theta_cos, n1_O, n2_O, axis_cross_n1);
-  }
+  const double inv_l = 1.0 / l;
+  const double inverse_s4_norm = 1.0 / (l * fabs(sa2));
+  const double l_ca2 = l * ca2;  // s5 . r6
+  const double r6_scale = 1.0 - a5 * inverse_s4_norm;
+  const double s5_scale = -d5 + a5 * l_ca2 * inverse_s4_norm;
+
+  const double rO_r6 = g.R2 - a7 * rO_i6;
+  const double r4_r6 = r6_scale * l2 + s5_scale * l_ca2;
+  const double r4_s5 = r6_scale * l_ca2 + s5_scale;
+  const double orientation_offset = rO_r6 * r4_s5;
+
+  const double c1_i6 = cos_d * g.c1_iE + sin_d * g.c1_jE;
+  const double c2_i6 = cos_d * g.c2_iE + sin_d * g.c2_jE;
+  const double c1_s6 = cos_d * g.c1_jE - sin_d * g.c1_iE;
+  const double c2_s6 = cos_d * g.c2_jE - sin_d * g.c2_iE;
+  const double c1_r6 = g.c1_rO - a7 * c1_i6;
+  const double c2_r6 = g.c2_rO - a7 * c2_i6;
+
+  const double p_over_l = p * inv_l;
+  const double c1_iC = (g.c1[0] * n0 + g.c1[1] * n1c + g.c1[2] * n2c) * inv_nn;
+  const double c2_iC = (g.c2[0] * n0 + g.c2[1] * n1c + g.c2[2] * n2c) * inv_nn;
+  const double rO_iC = g.a7_rO_kE * inv_nn;
+  const double c1_jC = -inv_nn * (l * c1_s6 - p_over_l * c1_r6);
+  const double c2_jC = -inv_nn * (l * c2_s6 - p_over_l * c2_r6);
+  const double rO_jC = -inv_nn * (l * p - p_over_l * rO_r6);
+  const double c1_kC = -inv_l * c1_r6;
+  const double c2_kC = -inv_l * c2_r6;
+  const double rO_kC = -inv_l * rO_r6;
+
+  const double v0 = -sa2 * cos_gamma;
+  const double v1 = -sa2 * sin_gamma;
+  const double v2 = -ca2;
+  const double second = 2.0 * sa2 * cos_gamma;  // s5[1] = s5[0] + second*i_C
+  const double c1_s5 = v0 * c1_iC + v1 * c1_jC + v2 * c1_kC;
+  const double c2_s5 = v0 * c2_iC + v1 * c2_jC + v2 * c2_kC;
+  const double rO_s5 = v0 * rO_iC + v1 * rO_jC + v2 * rO_kC;
+
+  const double flip0 = rO_s5 * r4_r6 - orientation_offset < 0.0 ? -1.0 : 1.0;
+  signed_errs[0] = swivel_error_from_scaled(
+      g.theta_sin, g.theta_cos, flip0 * (r6_scale * c1_r6 + s5_scale * c1_s5),
+      flip0 * (r6_scale * c2_r6 + s5_scale * c2_s5));
+  const double c1_s5b = c1_s5 + second * c1_iC;
+  const double c2_s5b = c2_s5 + second * c2_iC;
+  const double rO_s5b = rO_s5 + second * rO_iC;
+  const double flip1 = rO_s5b * r4_r6 - orientation_offset < 0.0 ? -1.0 : 1.0;
+  signed_errs[1] = swivel_error_from_scaled(
+      g.theta_sin, g.theta_cos, flip1 * (r6_scale * c1_r6 + s5_scale * c1_s5b),
+      flip1 * (r6_scale * c2_r6 + s5_scale * c2_s5b));
   return SwivelSample{signed_errs, {q7, q7}};
 }
 
@@ -1795,43 +1898,45 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   const JointLimits& limits = joint_limits();
   const double q7_low = limits.lower[6];
   double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
-  const array<double, 3> axis_cross_n1 = Cross(u_O7S_O, n1_O);
-  const double theta_sin = sin(theta);
-  const double theta_cos = cos(theta);
   array<array<double, 2>, MAX_N_POINTS> SignedErrs;
   array<array<double, 2>, MAX_N_POINTS> q7s;
-  const double step_cos = cos(-q7_step);
-  const double step_sin = sin(-q7_step);
   const double fine_step =
       n_fine_search == 0 ? 0.0 : q7_step / (2 * n_fine_search);
-  const double fine_step_cos = n_fine_search == 0 ? 1.0 : cos(-fine_step);
-  const double fine_step_sin = n_fine_search == 0 ? 0.0 : sin(-fine_step);
-  array<double, 3> sweep_i_6;
-  array<double, 3> sweep_s6;
-  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low, sweep_i_6, sweep_s6);
+  // Positive-angle rotation constants.  The cursor (cos(delta), sin(delta))
+  // rotates by -q7_step per coarse sample, and the fine scan inside each
+  // sample's window starts half a coarse step below it.
+  const double cos_step = cos(q7_step);
+  const double sin_step = sin(q7_step);
+  const double cos_half = cos(0.5 * q7_step);
+  const double sin_half = sin(0.5 * q7_step);
+  const double cos_fine = n_fine_search == 0 ? 1.0 : cos(fine_step);
+  const double sin_fine = n_fine_search == 0 ? 0.0 : sin(fine_step);
+  const SwivelGeometry geometry = build_swivel_geometry(
+      sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
+  double cos_d = cos(PI / 4.0 - q7_low);
+  double sin_d = sin(PI / 4.0 - q7_low);
 
   // cout << "\nn1_O = " << n1_O[0] << ", " << n1_O[1] << ", " << n1_O[2] <<
   // endl;
 
   for (unsigned int i = 0; i < n_points; i++) {
     const double q7 = q7_low + i * q7_step;
-    array<double, 3> sample_i_6 = sweep_i_6;
-    array<double, 3> sample_s6 = sweep_s6;
     // cout << "\nq7 = " << q7s[i]*180/PI << endl;
-    const SwivelSample sample = theta_err_from_q7(
-        q7, theta_sin, theta_cos, sweep_i_E_O, sweep_j_E_O, sample_i_6,
-        sample_s6, n1_O, axis_cross_n1, r_O7S_O, q7_step, fine_step,
-        fine_step_cos, fine_step_sin, n_fine_search, true);
+    const SwivelSample sample =
+        theta_err_from_q7(q7, geometry, q7_step, fine_step, cos_fine, sin_fine,
+                          cos_half, sin_half, cos_d, sin_d, n_fine_search);
     SignedErrs[i] = sample.signed_errors;
     q7s[i] = sample.q7s;
     if (i + 1 < n_points) {
       // Re-anchor occasionally so the recurrence cannot accumulate meaningful
       // roundoff over the maximum 1000-point sweep.
       if ((i + 1) % 128 == 0) {
-        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low + (i + 1) * q7_step,
-                           sweep_i_6, sweep_s6);
+        cos_d = cos(PI / 4.0 - (q7_low + (i + 1) * q7_step));
+        sin_d = sin(PI / 4.0 - (q7_low + (i + 1) * q7_step));
       } else {
-        advance_wrist_axes(step_cos, step_sin, sweep_i_6, sweep_s6);
+        const double nc = cos_d * cos_step + sin_d * sin_step;
+        sin_d = sin_d * cos_step - cos_d * sin_step;
+        cos_d = nc;
       }
     }
   }
@@ -2587,39 +2692,41 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   tmp = Norm(r_O7S_O);
   array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
                               r_O7S_O[2] / tmp};
-  const array<double, 3> axis_cross_n1 = Cross(u_O7S_O, n1_O);
-  const double theta_sin = sin(theta);
-  const double theta_cos = cos(theta);
   const JointLimits& limits = joint_limits();
   const double q7_low = limits.lower[6];
   double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
   array<array<double, 2>, MAX_N_POINTS> SignedErrs;
   array<array<double, 2>, MAX_N_POINTS> q7s;
-  const double step_cos = cos(-q7_step);
-  const double step_sin = sin(-q7_step);
   const double fine_step =
       n_fine_search == 0 ? 0.0 : q7_step / (2 * n_fine_search);
-  const double fine_step_cos = n_fine_search == 0 ? 1.0 : cos(-fine_step);
-  const double fine_step_sin = n_fine_search == 0 ? 0.0 : sin(-fine_step);
-  array<double, 3> sweep_i_6;
-  array<double, 3> sweep_s6;
-  wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low, sweep_i_6, sweep_s6);
+  // Positive-angle rotation constants.  The cursor (cos(delta), sin(delta))
+  // rotates by -q7_step per coarse sample, and the fine scan inside each
+  // sample's window starts half a coarse step below it.
+  const double cos_step = cos(q7_step);
+  const double sin_step = sin(q7_step);
+  const double cos_half = cos(0.5 * q7_step);
+  const double sin_half = sin(0.5 * q7_step);
+  const double cos_fine = n_fine_search == 0 ? 1.0 : cos(fine_step);
+  const double sin_fine = n_fine_search == 0 ? 0.0 : sin(fine_step);
+  const SwivelGeometry geometry = build_swivel_geometry(
+      sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
+  double cos_d = cos(PI / 4.0 - q7_low);
+  double sin_d = sin(PI / 4.0 - q7_low);
   for (unsigned int i = 0; i < n_points; i++) {
     const double q7 = q7_low + i * q7_step;
-    array<double, 3> sample_i_6 = sweep_i_6;
-    array<double, 3> sample_s6 = sweep_s6;
-    const SwivelSample sample = theta_err_from_q7(
-        q7, theta_sin, theta_cos, sweep_i_E_O, sweep_j_E_O, sample_i_6,
-        sample_s6, n1_O, axis_cross_n1, r_O7S_O, q7_step, fine_step,
-        fine_step_cos, fine_step_sin, n_fine_search, true);
+    const SwivelSample sample =
+        theta_err_from_q7(q7, geometry, q7_step, fine_step, cos_fine, sin_fine,
+                          cos_half, sin_half, cos_d, sin_d, n_fine_search);
     SignedErrs[i] = sample.signed_errors;
     q7s[i] = sample.q7s;
     if (i + 1 < n_points) {
       if ((i + 1) % 128 == 0) {
-        wrist_axes_from_q7(sweep_i_E_O, sweep_j_E_O, q7_low + (i + 1) * q7_step,
-                           sweep_i_6, sweep_s6);
+        cos_d = cos(PI / 4.0 - (q7_low + (i + 1) * q7_step));
+        sin_d = sin(PI / 4.0 - (q7_low + (i + 1) * q7_step));
       } else {
-        advance_wrist_axes(step_cos, step_sin, sweep_i_6, sweep_s6);
+        const double nc = cos_d * cos_step + sin_d * sin_step;
+        sin_d = sin_d * cos_step - cos_d * sin_step;
+        cos_d = nc;
       }
     }
   }
