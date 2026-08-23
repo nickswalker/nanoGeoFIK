@@ -33,7 +33,7 @@ Mean end-effector error evaluated across random valid poses by comparing forward
 | :--- | :--- | :--- | :--- | :--- |
 | `franka_ik_q4` | $6 \times 10^{-14}$ m | ✓ $3 \times 10^{-16}$ m | $3 \times 10^{-13}$ rad | ✓ $6 \times 10^{-16}$ rad |
 | `franka_ik_q5` | *(Not supported)* | ✓ $2 \times 10^{-14}$ m | *(Not supported)* | ✓ $1 \times 10^{-13}$ rad |
-| `franka_ik_q6` | ✓ $9 \times 10^{-14}$ m | $2 \times 10^{-12}$ m | ✓ $3 \times 10^{-13}$ rad | $2 \times 10^{-12}$ rad |
+| `franka_ik_q6` | $9 \times 10^{-14}$ m | ✓ $9 \times 10^{-15}$ m | $3 \times 10^{-13}$ rad | ✓ $2 \times 10^{-14}$ rad |
 | `franka_ik_q7` | $2 \times 10^{-6}$ m | ✓ $2 \times 10^{-16}$ m | $1 \times 10^{-5}$ rad | ✓ $4 \times 10^{-16}$ rad |
 | `franka_ik_swivel` | $1 \times 10^{-5}$ m | ✓ $2 \times 10^{-16}$ m | $2 \times 10^{-13}$ rad | ✓ $4 \times 10^{-16}$ rad |
 

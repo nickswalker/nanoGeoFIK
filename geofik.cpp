@@ -83,11 +83,13 @@ constexpr double SING_TOL = 1e-5;
 // replaced valid near-singular solutions with an arbitrary q1 value.
 constexpr double SHOULDER_SING_TOL = 1e-8;
 
-// The closed-form q6 construction contains 1/sin(q6), so use its parallel
-// fallback only in the narrow region where that construction is genuinely
-// ill-conditioned. Reusing SING_TOL here created an avoidable no-solution band
-// for requested q6 values between roughly 1e-6 and 1e-5 rad.
-constexpr double WRIST_PARALLEL_TOL = 1e-6;
+// The closed-form q6 construction divides by sin(q6): its cone step
+// subtracts two O(a7/sin(q6)) quantities whose difference is O(sin(q6)), so
+// below |sin(q6)| ~ SING_TOL it carries only ~5 significant digits while the
+// parallel construction stays exact. The parallel branch therefore runs
+// first across the whole sliver; it can fail to assemble for individual
+// poses, which fall through to the closed form so coverage never regresses.
+constexpr double WRIST_PARALLEL_TOL = 1e-5;
 
 // Inverse-trig domain clamps are for floating-point overshoot only. A looser
 // geometric tolerance admits roots that do not assemble into the requested arm.
@@ -1348,9 +1350,18 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
-  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL)  // PARALLEL CASE:
-    return franka_ik_q6_parallel(r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols,
-                                 q1_sing);
+  // Wrist nearly parallel to k_E: the closed form below divides by sin(q6),
+  // and its cone step subtracts two O(a7/sin(q6)) quantities whose
+  // difference is O(sin(q6)), so at |sin(q6)| < SING_TOL it carries only
+  // ~5 significant digits. The parallel construction works with O(1)
+  // quantities and stays exact across this whole sliver, so it goes first.
+  // It can fail to assemble for individual poses, though; those fall
+  // through to the closed form so coverage never regresses.
+  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
+    const unsigned int n_parallel = franka_ik_q6_parallel(
+        r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols, q1_sing);
+    if (n_parallel > 0) return n_parallel;
+  }
 
   // NON-PARALLEL CASE:
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
@@ -1379,16 +1390,30 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
       return 0;
     }
   }
-  const double sin_tau = sqrt(std::max(0.0, 1.0 - tmp * tmp));
+  // sin^2(tau) = (b1-(lP-c))*(b1+(lP-c))*(lP+c-b1)*(lP+c+b1) / (2*lP*c)^2
+  // is Heron's formula for this triangle.  Every factor is a difference of
+  // like-sized lengths, so unlike 1 - tmp*tmp it keeps full relative
+  // precision as the triangle flattens (tmp -> +-1) -- exactly the
+  // wrist-near-parallel regime where the construction divides by sin(q6).
+  const double lP_minus_c = lP - c;
+  const double lP_plus_c = lP + c;
+  const double sin_tau =
+      sqrt(std::max(0.0, (b1 - lP_minus_c) * (b1 + lP_minus_c) *
+                             (lP_plus_c - b1) * (lP_plus_c + b1))) /
+      (2 * lP * c);
   unsigned int n_gamma_sols = 1;
   if ((d3 + d5 + lC < lP) && (lP < b1 + c)) n_gamma_sols = 2;
   // gamma2 is base+tau for the normal elbow assembly and base-tau for
-  // the rare second assembly.  Only cos(gamma2) is used below, so compose
-  // it directly from the triangle ratios instead of evaluating acos,
-  // atan, and then cos again.
+  // the rare second assembly.  cos(gamma2) and |sin(gamma2)| are composed
+  // directly from the triangle ratios instead of evaluating acos, atan,
+  // and then cos/sin again; composing both avoids the complement-of-a-
+  // complement loss in 1 - cos(gamma2)^2, which is what keeps the fourth
+  // joint axis unit-length here.
   const double base_numerator = d5 + lC;
   double cos_gamma2s[2] = {(base_numerator * tmp - a5 * sin_tau) / c,
                            (base_numerator * tmp + a5 * sin_tau) / c};
+  double sin_gamma2s[2] = {(sin_tau * base_numerator + tmp * a5) / c,
+                           (sin_tau * base_numerator - tmp * a5) / c};
   const double cone_denominator = fabs(sg1) * sqrt(Cx * Cx + Cy * Cy);
   const double u2_x = Cx * sg1;
   const double u2_y = Cy * sg1;
@@ -1425,8 +1450,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     tmp_v = {-sg1 * (cos_u1 * cos_u2 + sin_u1 * sin_u2),
              -sg1 * (sin_u1 * cos_u2 - cos_u1 * sin_u2), cg1};
     column_1s_times_vec(ROE, tmp_v, s5s[n_sols]);
-    const double inverse_s4_norm =
-        1.0 / (lP * sqrt(std::max(0.0, 1.0 - cos_gamma2s[i] * cos_gamma2s[i])));
+    const double inverse_s4_norm = 1.0 / (lP * fabs(sin_gamma2s[i]));
     inverse_s4_norms[n_sols] = inverse_s4_norm;
     n_sols++;
     q7s[n_sols] = PI / 4 + u1 + u2;
@@ -4090,10 +4114,15 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                           Jacobian_ee, q1_sing);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
-  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL)
-    // PARALLEL CASE:
-    return franka_J_ik_q6_parallel(r, r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, Jsols,
-                                   qsols, joint_angles, Jacobian_ee, q1_sing);
+  // Parallel branch first in the near-parallel sliver (see franka_ik_q6):
+  // it is exact there, and only falls through to the closed form when it
+  // cannot assemble.
+  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
+    const unsigned int n_parallel =
+        franka_J_ik_q6_parallel(r, r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, Jsols,
+                                qsols, joint_angles, Jacobian_ee, q1_sing);
+    if (n_parallel > 0) return n_parallel;
+  }
   // NON-PARALLEL CASE:
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
   const double cg1 = -cos_q6;  // cos(pi-q6)
@@ -4121,12 +4150,22 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
       return 0;
     }
   }
-  const double sin_tau = sqrt(std::max(0.0, 1.0 - tmp * tmp));
+  // Same Heron-stable triangle and gamma2 composition as franka_ik_q6:
+  // every factor is a difference of like-sized lengths, so precision
+  // survives the near-degenerate triangles of the wrist-near-parallel band.
+  const double lP_minus_c = lP - c;
+  const double lP_plus_c = lP + c;
+  const double sin_tau =
+      sqrt(std::max(0.0, (b1 - lP_minus_c) * (b1 + lP_minus_c) *
+                             (lP_plus_c - b1) * (lP_plus_c + b1))) /
+      (2 * lP * c);
   unsigned int n_gamma_sols = 1;
   if ((d3 + d5 + lC < lP) && (lP < b1 + c)) n_gamma_sols = 2;
   const double base_numerator = d5 + lC;
   double cos_gamma2s[2] = {(base_numerator * tmp - a5 * sin_tau) / c,
                            (base_numerator * tmp + a5 * sin_tau) / c};
+  double sin_gamma2s[2] = {(sin_tau * base_numerator + tmp * a5) / c,
+                           (sin_tau * base_numerator - tmp * a5) / c};
   const double cone_denominator = fabs(sg1) * sqrt(Cx * Cx + Cy * Cy);
   const double u2_x = Cx * sg1;
   const double u2_y = Cy * sg1;
@@ -4159,8 +4198,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     tmp_v = {-sg1 * (cos_u1 * cos_u2 + sin_u1 * sin_u2),
              -sg1 * (sin_u1 * cos_u2 - cos_u1 * sin_u2), cg1};
     column_1s_times_vec(ROE, tmp_v, s5s[n_sols]);
-    const double inverse_s4_norm =
-        1.0 / (lP * sqrt(std::max(0.0, 1.0 - cos_gamma2s[i] * cos_gamma2s[i])));
+    const double inverse_s4_norm = 1.0 / (lP * fabs(sin_gamma2s[i]));
     inverse_s4_norms[n_sols] = inverse_s4_norm;
     n_sols++;
     q7s[n_sols] = PI / 4 + u1 + u2;
