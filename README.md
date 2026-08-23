@@ -1,7 +1,7 @@
 # nanoGeoFIK: An Even Faster Analytical Inverse Kinematics Solver for Franka Emika Robots
 
 > [!NOTE]
-> **nanoGeoFIK** is a high-performance fork of [GeoFIK](https://github.com/PabloLopezCustodio/GeoFIK). It provides **5x–9x single-thread speedups** (bringing analytical joint solves from microseconds down to ~340–760 _nano_seconds and the numerical swivel sweep from ~134 µs to ~15 µs), complete thread-safety with zero global state, SIMD batch acceleration (AVX2/AVX-512), and a new closed-form analytical solver for [$q_5$](#franka_ik_q5).
+> **nanoGeoFIK** is a high-performance fork of [**GeoFIK** (**Geo**metric **F**ranka **IK**)](https://github.com/PabloLopezCustodio/GeoFIK), an analytical geometric solver for the inverse kinematics (IK) of the Franka arm. It provides **5x–9x single-thread speedups** (bringing analytical joint solves from microseconds down to ~340–760 _nano_seconds and the numerical swivel sweep from ~134 µs to ~15 µs), complete thread-safety with zero global state, SIMD batch acceleration (AVX2/AVX-512), and a new closed-form analytical solver for [$q_5$](#franka_ik_q5) It was created with a range of frontier coding models circa summer 2026.
 
 ## Performance Comparison
 
