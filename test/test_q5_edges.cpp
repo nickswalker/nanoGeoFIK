@@ -115,21 +115,7 @@ int main() {
     std::cout << "unreachable pose: zero solutions, rows NaN\n";
   }
 
-  // 4. Scan-density argument validation mirrors franka_ik_swivel().
-  {
-    const auto& q = kHardConfigurations[0];
-    const Eigen::Matrix4d target = franka_fk(q, 'E');
-    const std::array<double, 3> r = position(target);
-    const std::array<double, 9> roe = row_major_rotation(target);
-    std::array<std::array<double, 7>, 8> qsols;
-    require(franka_ik_q5(r, roe, q[4], qsols, PI / 2, 0, 1) == 0,
-            "n_points=1 must be rejected");
-    require(franka_ik_q5(r, roe, q[4], qsols, PI / 2, 0, 1001) == 0,
-            "n_points above the cap must be rejected");
-    std::cout << "scan density arguments validated\n";
-  }
-
-  // 5. Jacobian variant without joint angles: Jacobians only, consistent
+  // 4. Jacobian variant without joint angles: Jacobians only, consistent
   // with J_from_q at the same configuration.
   {
     std::mt19937_64 rng(777);

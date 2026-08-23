@@ -109,8 +109,7 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q5,
                           std::array<std::array<double, 7>, 8>& qsols,
                           const double q1_sing = PI / 2,
-                          const double q7_sing = 0,
-                          const unsigned int n_points = 720);
+                          const double q7_sing = 0);
 
 /**
  * @brief IK with swivel angle as free variable (numerical).
@@ -234,8 +233,7 @@ unsigned int franka_J_ik_q5(
     const double q5, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
     std::array<std::array<double, 7>, 8>& qsols,
     const bool joint_angles = false, const char Jacobian_ee = 'E',
-    const double q1_sing = PI / 2, const double q7_sing = 0,
-    const unsigned int n_points = 720);
+    const double q1_sing = PI / 2, const double q7_sing = 0);
 
 /**
  * @brief IK to calculate Jacobian and joint angles with swivel angle as free

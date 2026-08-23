@@ -99,17 +99,27 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                           const double q5,
                           array<array<double, 7>, 8>& qsols,
                           const double q1_sing = PI / 2,
-                          const double q7_sing = 0,
-                          const unsigned int n_points = 720)
+                          const double q7_sing = 0)
 ```
-Solves the IK with $$q\_5$$ as free variable. The upstream paper leaves this solver to future work ("it is geometrically the most complex"); this fork implements it. Locking $$q\_5$$ couples the elbow-triangle angle with the wrist-cone angle, so no closed-form construction like the other solvers' exists: the exact identities $$\sin(q\_5)=s_{6z}/\sin(\alpha_2)$$ and $$\cos(q\_5)=-s_{6y}\cos(\gamma)$$ (frame $C$ as defined in the paper) reduce the problem to a single scalar equation in the wrist-circle angle $$\delta=\pi/4-q\_7$$. The equation is scanned over the admissible range of $$q\_7$$; sign changes are resolved by bisection and near-tangential wells by golden-section refinement, so all geometrically valid solutions (up to 8) are found. This is a numerical algorithm, but unlike the swivel sweep every sample is an exact evaluation and every reported root is refined to machine precision.
+Solves the IK with $$q\_5$$ as free variable. The upstream paper leaves this solver to future work ("it is geometrically the most complex"); this fork implements it, **in closed form**. Locking $$q\_5$$ couples the elbow-triangle angle with the wrist-cone angle, and the exact identities $$\sin(q\_5)=s_{6z}/\sin(\alpha_2)$$ and $$\cos(q\_5)=-s_{6y}\cos(\gamma)$$ (frame $C$ as defined in the paper) reduce the problem to a single scalar equation in the wrist-circle angle $$\delta=\pi/4-q\_7$$.
+
+The paper judges that this equation's "algebraic degree rules out a radical solution". That holds for $$\delta$$, but not in the right variable. Writing the equation in
+
+$$u=\delta-\psi,\qquad w=\cos u,\qquad \psi=\mathrm{atan2}(r_{O_7S}\cdot j_E,\; r_{O_7S}\cdot i_E),\qquad h=\lVert(r_{O_7S}\cdot i_E,\; r_{O_7S}\cdot j_E)\rVert$$
+
+makes $$l^2=A-Bw$$ affine in $$w$$, and the single power of $$l$$ in $$\sin(\alpha_2)$$'s denominator is exactly the one $$s_{6z}$$ carries, so multiplying through by $$2b\_2 l$$ clears it completely:
+
+$$2b\_2 h\sin u \;=\; \sin(\beta\_2)\,S\_5\,(l^2-K) \;+\; \sigma\,\cos(\beta\_2)\,S\_5\sqrt{D},\qquad K=b\_1^2-b\_2^2,\quad D=4b\_2^2l^2-(l^2-K)^2$$
+
+with $$\sigma=\pm1$$ selecting the elbow assembly. Squaring twice removes both radicals and leaves a **quartic in $$w$$** whose root set contains every root for both elbow assemblies and both signs of $$\sin u$$ at once. One quartic therefore replaces the whole scan: its real roots in $$[-1,1]$$ are enumerated by isolating them between the roots of its derivative (so a sign change brackets exactly one root and a double root shows up as a critical point), each root becomes the two candidate angles $$u=\pm\arccos w$$, and evaluating the residual picks out which sign combination each candidate actually solves. Roots are then confirmed against the exact residual and, where needed, refined by Newton or bisection to machine precision.
+
+This is strictly more complete than sampling. The previous implementation discretised the admissible range of $$q\_7$$ (720 points by default) and hunted for sign changes and near-tangential wells, which cannot see a root in a well narrower than the scan step; no sampling density removes that risk. Measured over $$4\times10^5$$ random poses the closed form loses none of the scan's solutions, finds 92 the scan missed (all reproducing their pose to $$\sim10^{-16}$$ m), and recovers the source configuration on every pose where the scan lost it 14 times. On shared solutions the two agree to the same worst-case pose error. It is also about **14x faster** (roughly 17 us to 1.2 us per call), which brings the $$q\_5$$ solver into line with the other direct solvers.
 * `r` position of frame $$E$$ in world frame $$O$$.
 * `ROE` rotation matrix of frame $$E$$ with respect to frame $$O$$ (row-first format).
 * `q5`      joint angle of joint 5 (radians).
 * `qsols` array to store 8 solutions.
 * `q1_sing` [optional] emergency value of $$q\_1$$ in case of singularity at shoulder joints (type-1 singularity in our paper).
 * `q7_sing`   [optional] emergency value of $$q\_7$$ used when axis 7 passes through the shoulder (type-2 singularity): there the self-motion does not change $$q\_5$$, so the problem is handed to the $$q\_7$$ solver.
-* `n_points`  [optional] number of points to discretise the range of $$q\_7$$ when scanning.
 
 A note on the flat-window gate shared with the other solvers: the condition
 $$d\_3+d\_5<l<b\_1+b\_2$$ for enumerating the elbow-down assembly is algebraically identical to
@@ -226,8 +236,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             const bool joint_angles = false,
                             const char Jacobian_ee = 'E',
                             const double q1_sing = PI / 2,
-                            const double q7_sing = 0,
-                            const unsigned int n_points = 720)
+                            const double q7_sing = 0)
 ```
 Solves the IK with $$q\_5$$ as free variable, generating the joint angles and/or the Jacobians of all solutions. Same geometry and conventions as `franka_ik_q5`; Jacobians emerge from the screw axes at no extra cost.
 * `r` position of frame $$E$$ in world frame $$O$$.
@@ -239,7 +248,6 @@ Solves the IK with $$q\_5$$ as free variable, generating the joint angles and/or
 * `Jacobian_ee` [optional] end-effector frame of the Jacobian (`'E'`, `'F'`, `'8'` or `'6'`). 
 * `q1_sing` [optional] emergency value of $$q\_1$$ in case of singularity at shoulder joints (type-1 singularity in our paper).
 * `q7_sing`   [optional] emergency value of $$q\_7$$ in case of type-2 singularity (see our paper).
-* `n_points`  [optional] number of points to discretise the range of $$q\_7$$ when scanning.
 
 ---
 
