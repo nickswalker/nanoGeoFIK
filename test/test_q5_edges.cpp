@@ -48,7 +48,7 @@ const std::array<std::array<double, 7>, 5> kHardConfigurations = {{
 int main() {
   // 1. Hard regression configurations must recover their source arm.
   for (const auto& q : kHardConfigurations) {
-    const Eigen::Matrix4d target = franka_fk(q, 'E');
+    const Eigen::Matrix4d target = franka_fk(q);
     const std::array<double, 3> r = position(target);
     const std::array<double, 9> roe = row_major_rotation(target);
     std::array<std::array<double, 7>, 8> qsols;
@@ -90,7 +90,7 @@ int main() {
       // Delegated solutions carry the emergency q7.
       require(wrap_diff(qsols[i][6], q7_emergency) < kJointTol,
               "type-2 delegation ignored the emergency q7");
-      const Eigen::Matrix4d achieved = franka_fk(qsols[i], 'E');
+      const Eigen::Matrix4d achieved = franka_fk(qsols[i]);
       const double dp[3] = {achieved(0, 3) - r[0], achieved(1, 3) - r[1],
                             achieved(2, 3) - r[2]};
       const double pos_err =
@@ -103,7 +103,7 @@ int main() {
   // 3. Unreachable pose: no delta assembles, so zero solutions must come
   // back with all-NaN rows.
   {
-    const Eigen::Matrix4d target = franka_fk(kHardConfigurations[0], 'E');
+    const Eigen::Matrix4d target = franka_fk(kHardConfigurations[0]);
     const std::array<double, 3> far_r = {target(0, 3) + 1.0, target(1, 3),
                                          target(2, 3) + 0.5};
     std::array<std::array<double, 7>, 8> qsols;
@@ -123,13 +123,13 @@ int main() {
     for (int trial = 0; trial < 200; ++trial) {
       std::array<double, 7> q;
       for (int j = 0; j < 7; ++j) q[j] = U(rng) * 2.0;
-      const Eigen::Matrix4d target = franka_fk(q, 'E');
+      const Eigen::Matrix4d target = franka_fk(q);
       const std::array<double, 3> r = position(target);
       const std::array<double, 9> roe = row_major_rotation(target);
       std::array<std::array<std::array<double, 6>, 7>, 8> jsols;
       std::array<std::array<double, 7>, 8> qsols;
       const unsigned int count =
-          franka_J_ik_q5(r, roe, q[4], jsols, qsols, false, 'E');
+          franka_J_ik_q5(r, roe, q[4], jsols, qsols, false, Frame::EndEffector);
       unsigned int finite_jsols = 0;
       for (unsigned int i = 0; i < count; i += 2) {
         bool finite = std::isfinite(jsols[i][0][0]);
@@ -145,7 +145,7 @@ int main() {
              {roe[3], roe[4], roe[5]},
              {roe[6], roe[7], roe[8]}}};
         const auto q_rec = J_to_q(jsols[i], ree);
-        const Eigen::Matrix4d achieved = franka_fk(q_rec, 'E');
+        const Eigen::Matrix4d achieved = franka_fk(q_rec);
         const double dp[3] = {achieved(0, 3) - target(0, 3),
                               achieved(1, 3) - target(1, 3),
                               achieved(2, 3) - target(2, 3)};

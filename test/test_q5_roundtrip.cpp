@@ -51,7 +51,7 @@ void validate_solutions(const char* name,
                 << " instead of " << q5_requested << "\n";
       std::exit(EXIT_FAILURE);
     }
-    const Eigen::Matrix4d achieved = franka_fk(q, 'E');
+    const Eigen::Matrix4d achieved = franka_fk(q);
     const std::array<double, 3> dp = {achieved(0, 3) - target(0, 3),
                                       achieved(1, 3) - target(1, 3),
                                       achieved(2, 3) - target(2, 3)};
@@ -100,7 +100,7 @@ int main() {
     std::array<double, 7> q;
     for (int j = 0; j < 7; ++j)
       q[j] = lower[j] + (upper[j] - lower[j]) * 0.5 * (U(rng) + 1.0);
-    const Eigen::Matrix4d target = franka_fk(q, 'E');
+    const Eigen::Matrix4d target = franka_fk(q);
     const std::array<double, 3> r = position(target);
     const std::array<double, 9> roe = row_major_rotation(target);
 
@@ -118,7 +118,7 @@ int main() {
     // Jacobian variant: same joint angles, consistent Jacobians.
     std::array<std::array<std::array<double, 6>, 7>, 8> jsols;
     const unsigned int jcount =
-        franka_J_ik_q5(r, roe, q[4], jsols, qsols, true, 'E');
+        franka_J_ik_q5(r, roe, q[4], jsols, qsols, true, Frame::EndEffector);
     validate_solutions("franka_J_ik_q5", qsols, jcount, target, q[4]);
     if (!contains(qsols, jcount, q)) {
       std::cerr << "trial " << trial << ": J-variant lost source config\n";
@@ -126,7 +126,7 @@ int main() {
     }
     for (unsigned int i = 0; i < jcount; ++i) {
       if (!std::isfinite(qsols[i][0])) continue;
-      const auto jref = J_from_q(qsols[i], 'E');
+      const auto jref = J_from_q(qsols[i], Frame::EndEffector);
       for (int row = 0; row < 7; ++row)
         for (int col = 0; col < 6; ++col)
           if (std::fabs(jsols[i][row][col] - jref[row][col]) > 1e-9) {
@@ -151,7 +151,7 @@ int main() {
     std::array<double, 7> q;
     for (int j = 0; j < 7; ++j)
       q[j] = lower[j] + (upper[j] - lower[j]) * 0.5 * (U(rng) + 1.0);
-    const Eigen::Matrix4d target = franka_fk(q, 'E');
+    const Eigen::Matrix4d target = franka_fk(q);
     const std::array<double, 3> r = position(target);
     const std::array<double, 9> roe = row_major_rotation(target);
 

@@ -424,18 +424,18 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
                        const array<double, 3>& r4, const array<double, 3>& r5,
                        const array<double, 3>& r_EO_O,
                        array<array<array<double, 6>, 7>, 8>& Jsols,
-                       const int index, const char Jacobian_ee) {
+                       const int index, const Frame Jacobian_ee) {
   // saves the two Jacobian solutions for the given joint axes at Jsols[2*index]
   // and Jsols[2*index+1]. Jacobian_ee is the frame of the Jacobian end-effector
   // ('6', '8', 'F' or 'E') r4 = r_4S_O r5 = r_5S_O
   array<double, 3> r_1ee_O, r_4ee_O, r_5ee_O;
-  if (Jacobian_ee == '6') {
+  if (Jacobian_ee == Frame::Link6) {
     // r_P6_O = r_PS_O + r_S6_O
     //          r_PS_O - r_6S_O remember r_6S_O = r_5S_O
     r_1ee_O = {-r5[0], -r5[1], -r5[2]};
     r_4ee_O = {r4[0] - r5[0], r4[1] - r5[1], r4[2] - r5[2]};
     r_5ee_O = {0, 0, 0};
-  } else if (Jacobian_ee == '8' || Jacobian_ee == 'F') {
+  } else if (Jacobian_ee == Frame::Flange) {
     // r_PF_O = r_PE_O + r_EF_O
     //        = r_PS_O - rEO_O + rSO_O + r_EF_O
     //        = r_PS_O - rEO_O + (0,0,d1) + 0.1034*s7_O
@@ -478,7 +478,7 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
   Cross_(r_5ee_O, s6, m);  // r6 = r5
   Jsols[2 * index][5] = {s6[0], s6[1], s6[2], m[0], m[1], m[2]};
   Jsols[2 * index + 1][5] = {s6[0], s6[1], s6[2], m[0], m[1], m[2]};
-  if (Jacobian_ee == '6') {
+  if (Jacobian_ee == Frame::Link6) {
     Jsols[2 * index][6] = {0, 0, 0, 0, 0, 0};
     Jsols[2 * index + 1][6] = {0, 0, 0, 0, 0, 0};
   } else {
@@ -673,7 +673,7 @@ static array<double, 3> q_from_flipped_shoulder(const array<double, 6>& q) {
 
 // whole Jacobian and q
 array<double, 7> J_to_q(const array<array<double, 6>, 7>& J,
-                        const array<array<double, 3>, 3>& R, const char ee) {
+                        const array<array<double, 3>, 3>& R, const Frame ee) {
   // J is the transpose of the Jacobian
   // R is the rotation matrix of frame ee
   // ee must be a frame attached to the gripper: "E", "F" or "8".
@@ -687,7 +687,7 @@ array<double, 7> J_to_q(const array<array<double, 6>, 7>& J,
   s7 = {J[6][0], J[6][1], J[6][2]};
   Cross_(s6, s7, i7);
   ie = {R[0][0], R[1][0], R[2][0]};
-  q[6] = signed_angle(i7, ie, s7) + (ee == 'E' ? PI / 4 : 0);
+  q[6] = signed_angle(i7, ie, s7) + (ee == Frame::EndEffector ? PI / 4 : 0);
   const array<double, 6> lower = q_from_axes(s2, s3, s4, s5, s6, s7);
   std::copy(lower.begin(), lower.end(), q.begin());
   return q;
@@ -786,20 +786,34 @@ static void get_frame_transforms(array<Eigen::Matrix4d, 9>& Ti,
   Ti[8] = T_rot_z(-PI / 4, 0, 0, 0.1034);                           // T8E
 }
 
-static unsigned int ee_number(const char ee) {
-  if (ee == 'E')  // ask default value first
-    return 9;
-  if (ee == 'F' || ee == '8') return 8;
-  if (ee == '1' || ee == '2' || ee == '3' || ee == '4' || ee == '5' ||
-      ee == '6' || ee == '7')
-    return ee - '0';
+static unsigned int ee_number(const Frame ee) {
+  switch (ee) {
+    case Frame::EndEffector:
+      return 9;
+    case Frame::Flange:
+      return 8;
+    case Frame::Link7:
+      return 7;
+    case Frame::Link6:
+      return 6;
+    case Frame::Link5:
+      return 5;
+    case Frame::Link4:
+      return 4;
+    case Frame::Link3:
+      return 3;
+    case Frame::Link2:
+      return 2;
+    case Frame::Link1:
+      return 1;
+  }
   return 9;
 }
 
 static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle);
 static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
                                          const double angle, const int sign);
-array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const char ee) {
+array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
   // returns J^T for a given vector of joint angles, q. The end-effector frame
   // is ee OUTPUT: J^T \in R^(7,6): array<array<double,6>,7> INPUT: q \in R^7:
   // array<double,7>
@@ -911,12 +925,12 @@ static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
   return transform;
 }
 
-Eigen::Matrix4d franka_fk(const array<double, 7>& q, const char ee) {
+Eigen::Matrix4d franka_fk(const array<double, 7>& q, const Frame ee) {
   // Forward kinematics function
   // INPUT: joint angles q, and end effector name ee
   // OUTPUT: TOee is the transformation matrix of frame ee w.r.t. frame O
-  if (ee == 'F' || ee == '8') return franka_flange_fk(q);
-  if (ee == 'E') {
+  if (ee == Frame::Flange) return franka_flange_fk(q);
+  if (ee == Frame::EndEffector) {
     Eigen::Matrix4d transform = franka_flange_fk(q);
     Eigen::Matrix3d rotation = transform.block<3, 3>(0, 0);
     transform.block<3, 1>(0, 3) += 0.1034 * rotation.col(2);
@@ -3685,7 +3699,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q7,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const char Jacobian_ee,
+                            const bool joint_angles, const Frame Jacobian_ee,
                             const double q1_sing) {
   // IK to calculate Jacobian and joint angles with q7 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
@@ -3808,7 +3822,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q4,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const char Jacobian_ee,
+                            const bool joint_angles, const Frame Jacobian_ee,
                             const double q1_sing, const double q7_sing) {
   // IK to calculate Jacobian and joint angles with q4 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
@@ -3971,7 +3985,7 @@ static unsigned int franka_J_ik_q6_parallel(
     const array<double, 9>& ROE, const int sgn,
     array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, const bool joint_angles,
-    const char Jacobian_ee, const double q1_sing) {
+    const Frame Jacobian_ee, const double q1_sing) {
   // Parallel case of the Jacobian IK with q6 as free variable. Only called by
   // franka_J_ik_q6(), not by the user. INPUT: r, r_ES_O, ROE, sgn  =
   // sign(cos(q6)), Jsols, qsols, joint_angles, Jacobian_ee, q1_sing. OUTPUT:
@@ -4091,7 +4105,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q6,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const char Jacobian_ee,
+                            const bool joint_angles, const Frame Jacobian_ee,
                             const double q1_sing, const double q7_sing) {
   // IK to calculate Jacobian and joint angles with q6 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
@@ -4272,7 +4286,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q5,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const char Jacobian_ee,
+                            const bool joint_angles, const Frame Jacobian_ee,
                             const double q1_sing, const double q7_sing) {
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // Same geometry and conventions as franka_ik_q5(); Jacobians are saved as
@@ -4342,7 +4356,7 @@ static void franka_J_ik_q7_one_sol(
     array<double, 3>& i_6_O, const array<double, 3>& r_O7S_O,
     const array<double, 3>& r, array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, unsigned int ind,
-    const bool joint_angles, const char Jacobian_ee, const unsigned int branch,
+    const bool joint_angles, const Frame Jacobian_ee, const unsigned int branch,
     const double q1_sing) {
   // returns the two solution related to one single branch of the IK with q7 as
   // free variable. The results are stored in Jsols[2*ind] and Jsols[2*ind+1]
@@ -4425,8 +4439,8 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 const array<double, 9>& ROE, const double theta,
                                 array<array<array<double, 6>, 7>, 8>& Jsols,
                                 array<array<double, 7>, 8>& qsols,
-                                const bool joint_angles, const char Jacobian_ee,
-                                const double q1_sing,
+                                const bool joint_angles,
+                                const Frame Jacobian_ee, const double q1_sing,
                                 const unsigned int n_points,
                                 const unsigned int n_fine_search) {
   // IK to calculate Jacobian and joint angles with swivel angle as free
