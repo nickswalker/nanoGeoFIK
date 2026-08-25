@@ -408,9 +408,9 @@ Calculates the swivel angle given the joint angles $q$.
 
 ## Examples
 
-The file `example_geofik.cpp` shows how to import GeoFIK, and how to call each of the solvers with case examples. For the fastest results, it is recommended to compile with optimization level 3, using a GCC compiler:
+The file `example_nanonanogeofik.cpp` shows how to import GeoFIK, and how to call each of the solvers with case examples. For the fastest results, it is recommended to compile with optimization level 3, using a GCC compiler:
 ```
-g++ example_geofik.cpp geofik.cpp -O3 -o example_geofik.exe
+g++ example_nanonanogeofik.cpp nanogeofik.cpp -O3 -o example_geofik.exe
 ```
 
 ### Minimal example:

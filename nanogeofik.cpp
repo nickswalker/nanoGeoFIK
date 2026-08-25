@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2025 Pablo Lopez-Custodio, 2026 Nick Walker
+
 /**
- * @file    geofik.cpp
+ * @file    nanogeofik.cpp
  * @brief   functions for the IK of the Franka arm.
  *
  * @details notation:
@@ -8,12 +11,12 @@
  *          - `ROF`: Rotation matrix representing the orientation of a frame F
  * with respect to frame O.
  *
- * @author  Pablo Lopez-Custodio
- * @date    2025-02-08
- * @version 1.0
+ * @author  Pablo Lopez-Custodio, Nick Walker
+ * @date    2026-08-25
+ * @version 2.0
  */
 
-#include "geofik.h"
+#include "nanogeofik.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +27,7 @@
 // detection.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
 #include <immintrin.h>
-#define GEOFIK_HAVE_AVX2_SWIVEL 1
+#define NANOGEOFIK_HAVE_AVX2_SWIVEL 1
 #endif
 
 // The upstream header carried a global `using namespace
@@ -32,10 +35,10 @@
 // includer) and moved here, so the implementation below compiles unchanged.
 using namespace std;
 
-#ifdef GEOFIK_VERBOSE
-static std::ostream& geofik_log() { return std::cerr; }
+#ifdef NANOGEOFIK_VERBOSE
+static std::ostream& nanogeofik_log() { return std::cerr; }
 #else
-static std::ostream& geofik_log() {
+static std::ostream& nanogeofik_log() {
   static struct NullBuffer : std::streambuf {
     int overflow(int c) override { return c; }
   } buffer;
@@ -145,7 +148,7 @@ constexpr unsigned int MAX_N_POINTS = 1000;
 //
 // Written without branches so it stays cheap when called on unpredictable data
 // and so a run of independent calls can vectorize.
-namespace geofik_atan {
+namespace nanogeofik_atan {
 
 // FDLIBM aT[]: atan(u) = u - u * (odd(u^2) + even(u^2)), |u| <= 7/16.
 constexpr double kA0 = 3.33333333333329318027e-01;
@@ -247,7 +250,7 @@ inline double atan2(const double y, const double x) {
   return atan2_finish(atan_octant(reduction.u), reduction.octant, y);
 }
 
-}  // namespace geofik_atan
+}  // namespace nanogeofik_atan
 
 // Branch-free sincos for the root scans.
 //
@@ -269,7 +272,7 @@ inline double atan2(const double y, const double x) {
 // tightest tolerance the solver checks a residual against, and the unit
 // circle closes to 2 eps.  Written without branches so a run of independent
 // calls vectorizes.
-namespace geofik_sincos {
+namespace nanogeofik_sincos {
 
 constexpr double kPio2Hi = 1.57079632673412561417e+00;
 constexpr double kPio2Lo = 6.07710050650619224932e-11;
@@ -314,12 +317,12 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
   cos_out = neg_cos ? -c0 : c0;
 }
 
-}  // namespace geofik_sincos
+}  // namespace nanogeofik_sincos
 
 #if defined(__GNUC__) || defined(__clang__)
-#define GEOFIK_NOINLINE __attribute__((noinline))
+#define NANOGEOFIK_NOINLINE __attribute__((noinline))
 #else
-#define GEOFIK_NOINLINE
+#define NANOGEOFIK_NOINLINE
 #endif
 
 // Runtime CPU dispatch for the public solvers.  The hot kernels are
@@ -334,17 +337,17 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
 // between clones where a mul/add pair contracts into an fma.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
     defined(__ELF__)
-#define GEOFIK_TARGET_CLONES \
+#define NANOGEOFIK_TARGET_CLONES \
   __attribute__((target_clones("avx2,fma", "default")))
 #else
-#define GEOFIK_TARGET_CLONES
+#define NANOGEOFIK_TARGET_CLONES
 #endif
 
 // Only a small fraction of sweep samples need an actual angle from the scaled
 // error gate below; keep that cold atan2 tail out of the hot sweep loop.
-static GEOFIK_NOINLINE double geofik_swivel_atan2(const double y,
-                                                  const double x) {
-  return geofik_atan::atan2(y, x);
+static NANOGEOFIK_NOINLINE double nanogeofik_swivel_atan2(const double y,
+                                                          const double x) {
+  return nanogeofik_atan::atan2(y, x);
 }
 
 // One thread_local object rather than three arrays.
@@ -360,7 +363,7 @@ struct JointLimits {
 };
 
 // The object is `thread_local` so each thread carries its own limit
-// configuration; a thread must call geofik_set_joint_limits itself to change
+// configuration; a thread must call nanogeofik_set_joint_limits itself to change
 // its limits. This lets concurrent threads solve safely without locking.
 thread_local JointLimits g_joint_limits = {
     {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973},
@@ -371,8 +374,8 @@ thread_local JointLimits g_joint_limits = {
 // hold on to the reference rather than touching the thread_local repeatedly.
 static inline const JointLimits& joint_limits() { return g_joint_limits; }
 
-void geofik_set_joint_limits(const array<double, 7>& lower,
-                             const array<double, 7>& upper) {
+void nanogeofik_set_joint_limits(const array<double, 7>& lower,
+                                 const array<double, 7>& upper) {
   JointLimits& limits = g_joint_limits;
   for (int i = 0; i < 7; i++) {
     limits.lower[i] = lower[i];
@@ -498,16 +501,17 @@ static double signed_angle(const array<double, 3>& v1,
   // return atan2(s[2]*(v1[0]*v2[1] - v1[1]*v2[0]) - s[1]*(v1[0]*v2[2] -
   // v1[2]*v2[0]) + s[0]*(v1[1]*v2[2] - v1[2]*v2[1]), v1[0]*v2[0] + v1[1]*v2[1]
   // + v1[2]*v2[2]);
-  return geofik_atan::atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
+  return nanogeofik_atan::atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
 }
 
 // The six atan2 evaluations are independent of each
-// other, and geofik_atan::atan2 is branch-free, so the arguments are gathered
-// first and the transcendentals are evaluated in one fixed-length loop.  That
-// loop vectorizes, which matters because these six calls were the single
-// largest cost in every direct solver (four assembled arms per solve, six calls
-// each).  The two variants that take a joint angle as given still evaluate all
-// six and discard one: a vectorized six is cheaper than a scalar five.
+// other, and nanogeofik_atan::atan2 is branch-free, so the arguments are
+// gathered first and the transcendentals are evaluated in one fixed-length
+// loop.  That loop vectorizes, which matters because these six calls were the
+// single largest cost in every direct solver (four assembled arms per solve,
+// six calls each).  The two variants that take a joint angle as given still
+// evaluate all six and discard one: a vectorized six is cheaper than a scalar
+// five.
 static const array<double, 3> kAxisY = {0.0, 1.0, 0.0};
 static const array<double, 3> kAxisZ = {0.0, 0.0, 1.0};
 
@@ -527,16 +531,17 @@ static inline void signed_angles(const double* sines, const double* cosines,
   double polynomial[kCount];
   unsigned char octant[kCount];
   for (int i = 0; i < kCount; ++i) {
-    const geofik_atan::AtanReduction reduction =
-        geofik_atan::atan2_reduce(sines[i], cosines[i]);
+    const nanogeofik_atan::AtanReduction reduction =
+        nanogeofik_atan::atan2_reduce(sines[i], cosines[i]);
     reduced[i] = reduction.u;
     octant[i] = reduction.octant;
   }
   // The one stage with no control flow, and the one that dominates the cost.
   for (int i = 0; i < kCount; ++i)
-    polynomial[i] = geofik_atan::atan_octant(reduced[i]);
+    polynomial[i] = nanogeofik_atan::atan_octant(reduced[i]);
   for (int i = 0; i < kCount; ++i)
-    angles[i] = geofik_atan::atan2_finish(polynomial[i], octant[i], sines[i]);
+    angles[i] =
+        nanogeofik_atan::atan2_finish(polynomial[i], octant[i], sines[i]);
 }
 
 static void check_limits(array<double, 7>& q, int n) {
@@ -553,11 +558,11 @@ static void check_limits(array<double, 7>& q, int n) {
     if (centered > PI) {
       centered = centered <= 3.0 * PI
                      ? centered - TWO_PI
-                     : geofik_atan::atan2(sin(centered), cos(centered));
+                     : nanogeofik_atan::atan2(sin(centered), cos(centered));
     } else if (centered < -PI) {
       centered = centered >= -3.0 * PI
                      ? centered + TWO_PI
-                     : geofik_atan::atan2(sin(centered), cos(centered));
+                     : nanogeofik_atan::atan2(sin(centered), cos(centered));
     }
     q[i] = limits.middle[i] + centered;
     if (q[i] < limits.lower[i])
@@ -938,7 +943,7 @@ static void franka_fk_all_frames(array<Eigen::Matrix4d, 9>& Ts,
   for (int i = 1; i < 9; i++) Ts[i] = Ts[i - 1] * Ti[i];
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q7(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q7,
                           array<array<double, 7>, 8>& qsols,
@@ -965,7 +970,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
   }
@@ -1058,7 +1063,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   return 2 * n_sols;
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
                           array<array<double, 7>, 8>& qsols,
@@ -1097,7 +1102,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
     if (lp2 * lp2 < SING_TOL * SING_TOL)
       lp2 = 0;
     else {
-      geofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) fill(qsols[i].begin(), qsols[i].end(), NAN);
       return 0;
     }
@@ -1115,14 +1120,14 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       sin_beta2 * cos_gamma_offset + cos_beta2 * sin_gamma_offset;
   const double Lp2 = r_O7S_E[0] * r_O7S_E[0] + r_O7S_E[1] * r_O7S_E[1];
   const double sqrt_Lp2 = sqrt(Lp2);
-  const double phi = geofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
+  const double phi = nanogeofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
   double tmp = (Lp2 + a7 * a7 - lp2) / (2 * sqrt_Lp2 * a7);
   // fixed condition
   if (tmp > 1.0) {
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      geofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -1133,7 +1138,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
   if ((tmp - 1) * (tmp - 1) < SING_TOL*SING_TOL)
       tmp = 1.0;
   if (tmp > 1.0) {
-      geofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
           fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -1239,7 +1244,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
   if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
   if (tmp < 0) {
-    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
     }
@@ -1299,7 +1304,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       s4 = {partial_J_O(0, 1), partial_J_O(1, 1), partial_J_O(2, 1)};
       s5 = {partial_J_O(0, 2), partial_J_O(1, 2), partial_J_O(2, 2)};
       s6 = {partial_J_O(0, 3), partial_J_O(1, 3), partial_J_O(2, 3)};
-      q7 = geofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
+      q7 = nanogeofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
@@ -1324,7 +1329,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   return 2 * ind;
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q6,
                           array<array<double, 7>, 8>& qsols,
@@ -1383,7 +1388,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      geofik_log() << "ERROR: unable to assembly kinematic chain";
+      nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -1417,7 +1422,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   const double cone_denominator = fabs(sg1) * sqrt(Cx * Cx + Cy * Cy);
   const double u2_x = Cx * sg1;
   const double u2_y = Cy * sg1;
-  const double u2 = geofik_atan::atan2(u2_x, u2_y);
+  const double u2 = nanogeofik_atan::atan2(u2_x, u2_y);
   const double sin_u2 = u2_x / cone_denominator;
   const double cos_u2 = u2_y / cone_denominator;
 
@@ -1689,7 +1694,7 @@ static inline bool q5_residual_slope(const Q5ScanCtx& ctx, const double x,
                                      const unsigned int branch, double& f_out,
                                      double& df_out) {
   double cos_d, sin_d;
-  geofik_sincos::sincos(x, sin_d, cos_d);
+  nanogeofik_sincos::sincos(x, sin_d, cos_d);
   const double ro_i6 = ctx.ro_iE * cos_d + ctx.ro_jE * sin_d;
   const double hs = ctx.ro_iE * sin_d - ctx.ro_jE * cos_d;
   const double l2 = ctx.ro_R2 + a7 * a7 - 2.0 * a7 * ro_i6;
@@ -1730,7 +1735,7 @@ static void q5_push_root(Q5Root* roots, unsigned int& n_roots,
 static inline void q5_set_root(Q5Root& out, const double delta,
                                const unsigned int branch) {
   out.delta = delta;
-  geofik_sincos::sincos(delta, out.sin_delta, out.cos_delta);
+  nanogeofik_sincos::sincos(delta, out.sin_delta, out.cos_delta);
   out.branch = branch;
 }
 
@@ -1747,7 +1752,7 @@ static bool q5_polish_root(const Q5ScanCtx& ctx, const unsigned int branch,
     // window).  Fall back to the plain residual so the caller can still
     // judge the candidate.
     double c, s;
-    geofik_sincos::sincos(x, s, c);
+    nanogeofik_sincos::sincos(x, s, c);
     if (!q5_residual(c, s, ctx.ro_iE, ctx.ro_jE, ctx.ro_R2, ctx.sin_q5, branch,
                      f))
       return false;
@@ -1795,7 +1800,7 @@ static bool q5_polish_root(const Q5ScanCtx& ctx, const unsigned int branch,
 static inline bool q5_residual_at(const Q5ScanCtx& ctx, const double x,
                                   const unsigned int branch, double& f_out) {
   double c, s;
-  geofik_sincos::sincos(x, s, c);
+  nanogeofik_sincos::sincos(x, s, c);
   return q5_residual(c, s, ctx.ro_iE, ctx.ro_jE, ctx.ro_R2, ctx.sin_q5, branch,
                      f_out);
 }
@@ -1933,7 +1938,7 @@ static int q5_cubic_real_roots(const double a2, const double a1,
       // identities cover all of them:
       //   cos(phi -+ 2pi/3) = -cos(phi)/2 +- sin(phi)*sqrt(3)/2.
       double sin_phi, cos_phi;
-      geofik_sincos::sincos(phi, sin_phi, cos_phi);
+      nanogeofik_sincos::sincos(phi, sin_phi, cos_phi);
       constexpr double kHalfRoot3 = 8.66025403784438646764e-01;
       const double half_cos = -0.5 * cos_phi;
       const double wing = kHalfRoot3 * sin_phi;
@@ -2124,7 +2129,7 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
       const double sin_d = sin_psi * w + cos_psi * sin_u;
       // Bring the candidate into the sweep window (its width is below 2*pi,
       // so the representative is unique).
-      double delta = geofik_atan::atan2(sin_d, cos_d);
+      double delta = nanogeofik_atan::atan2(sin_d, cos_d);
       delta -= TWO_PI * std::floor((delta - d_lo) / TWO_PI);
       if (!(delta > d_lo && delta < d_hi)) continue;
       double f_pair[2];
@@ -2141,7 +2146,7 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
           // the candidate unusable; anywhere else it is simply not a root.
           if (!at_edge) continue;
           if (!q5_step_into_window(ctx, branch, start, f_start)) continue;
-          geofik_sincos::sincos(start, start_sin, start_cos);
+          nanogeofik_sincos::sincos(start, start_sin, start_cos);
         }
         // A wrong sign combination leaves |F| at O(1); only a candidate that
         // is already near a root is worth refining.
@@ -2285,7 +2290,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                                     r_ES_O[2] - dE * k_E_O[2]};
   Q5Root roots[Q5_MAX_ROOTS];
   double sin_q5, cos_q5;
-  geofik_sincos::sincos(q5, sin_q5, cos_q5);
+  nanogeofik_sincos::sincos(q5, sin_q5, cos_q5);
   const unsigned int n_roots =
       find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots);
   array<double, 3> s2, s3, s4, s5, s6, r4, r6;
@@ -2436,7 +2441,7 @@ static inline double swivel_error_from_scaled(const double theta_sin,
   if (error_cos_scaled <= 0.0 ||
       fabs(error_sin_scaled) >= TAN_ERR_THRESH * error_cos_scaled)
     return copysign(1e15, error_sin_scaled);
-  return geofik_swivel_atan2(error_sin_scaled, error_cos_scaled);
+  return nanogeofik_swivel_atan2(error_sin_scaled, error_cos_scaled);
 }
 
 struct SwivelSample {
@@ -2729,7 +2734,7 @@ static inline void fill_lane_angles(const SwivelStepTable& table,
 
 // Evaluates one batch of samples through the two stages.  The SIMD variants
 // land here in a later change; for now this is the scalar path only.
-#ifdef GEOFIK_HAVE_AVX2_SWIVEL
+#ifdef NANOGEOFIK_HAVE_AVX2_SWIVEL
 // AVX2 versions of the two batch stages.  Each lane executes exactly the same
 // operation sequence as the scalar path -- explicit _mm256_* intrinsics, no FMA
 // contraction, IEEE divpd/sqrtpd -- so per-lane results are bit-identical to
@@ -3237,7 +3242,7 @@ static inline void swivel_sample_batch(const SwivelGeometry& g,
                                        const double* __restrict sin_delta,
                                        const bool gated,
                                        SwivelBatch& __restrict out) {
-#ifdef GEOFIK_HAVE_AVX2_SWIVEL
+#ifdef NANOGEOFIK_HAVE_AVX2_SWIVEL
 #if defined(__x86_64__) && defined(__AVX512F__)
   static const bool has_avx512 = __builtin_cpu_supports("avx512f");
   if (has_avx512) {
@@ -3587,7 +3592,7 @@ static double interpolate_swivel_q7(
   return q7_opt;
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_swivel(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
                               array<array<double, 7>, 8>& qsols,
@@ -3614,7 +3619,7 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
                               r[2] - d1 - dE * k_E_O[2]};
   double tmp = sqrt(r_O7S_O[1] * r_O7S_O[1] + r_O7S_O[0] * r_O7S_O[0]);
   if (tmp < SING_TOL) {
-    geofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: n1_O is undefined";
     for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
     return 0;
   }
@@ -3659,7 +3664,7 @@ double franka_swivel(const array<double, 7>& q) {
   array<double, 3> s4 = {Ts[3](0, 2), Ts[3](1, 2), Ts[3](2, 2)};
   double tmp = sqrt(r7[1] * r7[1] + r7[0] * r7[0]);
   if (tmp < SING_TOL) {
-    geofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: n1_O is undefined";
     return NAN;
   }
   array<double, 3> n1_O = {r7[1] / tmp, -r7[0] / tmp, 0};
@@ -3675,7 +3680,7 @@ double franka_swivel(const array<double, 7>& q) {
 // FUNCTIONS FOR JACOBIAN MATRIX
 // ==========================================================================
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q7,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -3708,7 +3713,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -3798,7 +3803,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   return 2 * n_sols;
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q4,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -3844,7 +3849,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
     if (lp2 * lp2 < SING_TOL * SING_TOL)
       lp2 = 0;
     else {
-      geofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) fill(qsols[i].begin(), qsols[i].end(), NAN);
       return 0;
     }
@@ -3865,13 +3870,13 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       sin_beta2 * cos_gamma_offset + cos_beta2 * sin_gamma_offset;
   const double Lp2 = r_O7S_E[0] * r_O7S_E[0] + r_O7S_E[1] * r_O7S_E[1];
   const double sqrt_Lp2 = sqrt(Lp2);
-  const double phi = geofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
+  const double phi = nanogeofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
   double tmp = (Lp2 + a7 * a7 - lp2) / (2 * sqrt_Lp2 * a7);
   if (tmp > 1.0) {
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      geofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -3984,7 +3989,7 @@ static unsigned int franka_J_ik_q6_parallel(
   double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
   if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
   if (tmp < 0) {
-    geofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4051,7 +4056,7 @@ static unsigned int franka_J_ik_q6_parallel(
       s4 = {partial_J_O(0, 1), partial_J_O(1, 1), partial_J_O(2, 1)};
       s5 = {partial_J_O(0, 2), partial_J_O(1, 2), partial_J_O(2, 2)};
       s6 = {partial_J_O(0, 3), partial_J_O(1, 3), partial_J_O(2, 3)};
-      q7 = geofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
+      q7 = nanogeofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
       tmp = s3[1] * s3[1] + s3[0] * s3[0];
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
@@ -4081,7 +4086,7 @@ static unsigned int franka_J_ik_q6_parallel(
   return 2 * ind;
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q6,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -4142,7 +4147,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      geofik_log() << "ERROR: unable to assembly kinematic chain";
+      nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4169,7 +4174,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   const double cone_denominator = fabs(sg1) * sqrt(Cx * Cx + Cy * Cy);
   const double u2_x = Cx * sg1;
   const double u2_y = Cy * sg1;
-  const double u2 = geofik_atan::atan2(u2_x, u2_y);
+  const double u2 = nanogeofik_atan::atan2(u2_x, u2_y);
   const double sin_u2 = u2_x / cone_denominator;
   const double cos_u2 = u2_y / cone_denominator;
   array<array<double, 3>, 4> s5s;
@@ -4292,7 +4297,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                                     r_ES_O[2] - dE * k_E_O[2]};
   Q5Root roots[Q5_MAX_ROOTS];
   double sin_q5, cos_q5;
-  geofik_sincos::sincos(q5, sin_q5, cos_q5);
+  nanogeofik_sincos::sincos(q5, sin_q5, cos_q5);
   const unsigned int n_roots =
       find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots);
   array<double, 3> s2, s3, s4, s5, s6, r4, r6;
@@ -4415,7 +4420,7 @@ static void franka_J_ik_q7_one_sol(
   }
 }
 
-GEOFIK_TARGET_CLONES
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 const array<double, 9>& ROE, const double theta,
                                 array<array<array<double, 6>, 7>, 8>& Jsols,
@@ -4452,7 +4457,7 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                               r[2] - d1 - dE * k_E_O[2]};
   double tmp = sqrt(r_O7S_O[1] * r_O7S_O[1] + r_O7S_O[0] * r_O7S_O[0]);
   if (tmp < SING_TOL) {
-    geofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: n1_O is undefined";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);

@@ -1,5 +1,7 @@
-#ifndef GEOFIK_H
-#define GEOFIK_H
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2025 Pablo Lopez-Custodio, 2026 Nick Walker
+
+#pragma once
 
 #include <Eigen/Dense>
 #include <array>
@@ -203,4 +205,13 @@ std::array<double, 7> J_to_q(const std::array<std::array<double, 6>, 7>& J,
  */
 double franka_swivel(const std::array<double, 7>& q);
 
-#endif
+// ============================================================================
+// Configuration
+// ============================================================================
+
+/**
+ * @brief Configures per-thread joint limits for subsequent IK solves.
+ */
+void nanogeofik_set_joint_limits(const std::array<double, 7>& lower,
+                                 const std::array<double, 7>& upper);
+

@@ -2,7 +2,7 @@
 #include <cstdlib>
 #include <iostream>
 
-#include "geofik.h"
+#include "nanogeofik.h"
 
 int main() {
   const std::array<double, 7> q = {

@@ -3,7 +3,7 @@
 #include <iostream>
 #include <random>
 
-#include "geofik.h"
+#include "nanogeofik.h"
 
 namespace {
 

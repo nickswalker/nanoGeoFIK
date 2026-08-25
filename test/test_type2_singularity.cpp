@@ -2,7 +2,7 @@
 #include <cstdlib>
 #include <iostream>
 
-#include "geofik.h"
+#include "nanogeofik.h"
 
 namespace {
 
