@@ -2,7 +2,7 @@
 
 **nanoGeoFIK** is a high-performance fork of [**GeoFIK** (**Geo**metric **F**ranka **IK**)](https://github.com/PabloLopezCustodio/GeoFIK), an analytical geometric solver for the inverse kinematics (IK) of the Franka arm. It provides:
 
-* **5x–9x single-thread speedups**, bringing analytical joint solves from microseconds down to ~340–760 nanoseconds and the numerical swivel sweep from ~134 µs to ~15 µs
+* **5x–8x single-thread speedups**, bringing analytical joint solves from microseconds down to ~220–760 nanoseconds and the numerical swivel sweep from ~56 µs to ~9.7 µs
 * Complete thread-safety with zero global state
 * A new closed-form analytical solver for [$q_5$](#franka_ik_q5)
 
@@ -17,26 +17,30 @@ For detailed information about the geometric formulations, tests, and experiment
 
 ## Comparison vs Original GeoFIK
 
-Single-thread benchmark measured on an AMD Zen 5 CPU (GCC 13, `-O3 -march=native` / AVX-512) across $10^6$ random poses:
+> [!Tip]
+> Speeds depend on your machine's architecture, and the compiler you use. Clang usually produces higher
+> performing binaries than GCC (~2x), which was used in the original GeoFIK benchmarks.
+
+Single-thread benchmark measured on an AMD Zen 5 CPU (all with Clang, `-O3 -march=native` / AVX-512) across $10^6$ random poses:
 
 | Solver / Function | Redundancy Parameter / Description | Upstream GeoFIK | nanoGeoFIK | Speedup |
 | :--- | :--- | :--- | :--- | :--- |
-| `franka_ik_q4` | $q_4$ joint angle | 3.70 µs | **0.63 µs** | **5.9x** |
-| `franka_ik_q5` | $q_5$ joint angle | *(Not supported)* | **0.76 µs** | **New** |
-| `franka_ik_q6` | $q_6$ joint angle | 2.09 µs | **0.34 µs** | **6.1x** |
-| `franka_ik_q7` | $q_7$ joint angle | 2.03 µs | **0.37 µs** | **5.5x** |
-| `franka_ik_swivel` | Swivel angle $\theta$ (500 pts) | 133.5 µs | **14.8 µs** | **9.0x** |
-| `franka_J_ik_q4` | $q_4$ IK + Jacobians | 3.70 µs | **0.63 µs** | **5.9x** |
-| `franka_J_ik_q5` | $q_5$ IK + Jacobians | *(Not supported)* | **0.75 µs** | **New** |
-| `franka_J_ik_q6` | $q_6$ IK + Jacobians | 2.09 µs | **0.34 µs** | **6.1x** |
-| `franka_J_ik_q7` | $q_7$ IK + Jacobians | 2.03 µs | **0.37 µs** | **5.4x** |
-| `franka_J_ik_swivel` | Swivel angle + Jacobians | 133.5 µs | **14.8 µs** | **9.0x** |
-| `franka_fk` | Forward Kinematics | 83 ns | 84 ns | 1.0x |
-| `J_from_q` | Jacobian from joint angles | 397 ns | **86 ns** | **4.6x** |
+| `franka_ik_q4` | $q_4$ joint angle | 2.17 µs | **0.44 µs** | **4.9x** |
+| `franka_ik_q5` | $q_5$ joint angle | *(Not supported)* | **0.67 µs** | **New** |
+| `franka_ik_q6` | $q_6$ joint angle | 2.09 µs | **0.27 µs** | **7.7x** |
+| `franka_ik_q7` | $q_7$ joint angle | 1.27 µs | **0.22 µs** | **5.8x** |
+| `franka_ik_swivel` | Swivel angle $\theta$ (500 pts) | 55.7 µs | **9.7 µs** | **5.7x** |
+| `franka_J_ik_q4` | $q_4$ IK + Jacobians | 2.31 µs | **0.48 µs** | **4.8x** |
+| `franka_J_ik_q5` | $q_5$ IK + Jacobians | *(Not supported)* | **0.76 µs** | **New** |
+| `franka_J_ik_q6` | $q_6$ IK + Jacobians | 2.09 µs | **0.29 µs** | **7.2x** |
+| `franka_J_ik_q7` | $q_7$ IK + Jacobians | 1.28 µs | **0.23 µs** | **5.6x** |
+| `franka_J_ik_swivel` | Swivel angle + Jacobians | 52.5 µs | **9.7 µs** | **5.4x** |
+| `franka_fk` | Forward Kinematics | 173 ns | **111 ns** | **1.6x** |
+| `J_from_q` | Jacobian from joint angles | 206 ns | **108 ns** | **1.9x** |
 
 ### Multi-Threaded Scaling
 
-The original implementation is not thread-safe. With per-thread state isolation, nanoGeoFIK scales linearly across CPU cores. On 24 threads, throughput reaches **~44.5 million solves/sec** (effective **~0.022 µs / solve**).
+The original implementation is not thread-safe. With per-thread state isolation, nanoGeoFIK scales linearly across CPU cores. On 24 threads, throughput reaches **~108 million solves/sec** (effective **~0.009 µs / solve**).
 
 ### Accuracy Comparison
 
@@ -52,7 +56,7 @@ nanoGeoFIK includes numerical precision and stability fixes, returning solutions
 
 ## Requirements
 
-This library is written in C++17 and requires a C++17 compliant compiler (tested with GCC 13). The functions use the Eigen library (tested with Eigen 3.4.0), which can be downloaded [here](https://eigen.tuxfamily.org).
+This library is written in C++17 and requires a C++17 compliant compiler (tested with Clang and GCC). The functions use the Eigen library (tested with Eigen 3.4.0), which can be downloaded [here](https://eigen.tuxfamily.org).
 
 ## Usage
 
@@ -455,7 +459,7 @@ Configures thread-local lower and upper joint limits (in radians) for subsequent
 The file `example_nanogeofik.cpp` demonstrates how to include nanoGeoFIK and call each of the solvers. For peak performance, compile with `-O3` and native architecture optimizations:
 
 ```bash
-g++ -std=c++17 -O3 -march=native -I/usr/include/eigen3 example_nanogeofik.cpp nanogeofik.cpp -o example_nanogeofik
+clang++ -std=c++17 -O3 -march=native -I/usr/include/eigen3 example_nanogeofik.cpp nanogeofik.cpp -o example_nanogeofik
 ```
 
 ### Minimal Example
