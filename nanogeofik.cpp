@@ -2409,6 +2409,20 @@ struct SwivelGeometry {
   double theta_sin, theta_cos;
 };
 
+// Stereographic reference normal (Elias & Wen, 2024).
+// Places the single algorithmic singularity ray at -z (pointing straight down into
+// the robot base/table, 100% outside the reachable workspace).
+// With e_t = [0, 0, 1] and e_r = [0, 1, 0]:
+//   n1(u) = e_r - (u . e_r)/(1 + u_z) * (u + e_t)
+static inline array<double, 3> stereographic_n1(const array<double, 3>& u) {
+  const double denom = 1.0 + u[2];
+  if (denom < 1e-6) {
+    return {1.0, 0.0, 0.0};
+  }
+  const double factor = u[1] / denom;
+  return {-factor * u[0], 1.0 - factor * u[1], -factor * (u[2] + 1.0)};
+}
+
 static SwivelGeometry build_swivel_geometry(const array<double, 3>& i_E_O,
                                             const array<double, 3>& j_E_O,
                                             const array<double, 3>& n1_O,
@@ -3631,19 +3645,18 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
                               r[2] - d1 - dE * k_E_O[2]};
-  double tmp = sqrt(r_O7S_O[1] * r_O7S_O[1] + r_O7S_O[0] * r_O7S_O[0]);
+  double tmp = Norm(r_O7S_O);
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: r_O7S_O is near zero";
     for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
     return 0;
   }
-  array<double, 3> n1_O = {r_O7S_O[1] / tmp, -r_O7S_O[0] / tmp, 0};
+  array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
+                              r_O7S_O[2] / tmp};
+  array<double, 3> n1_O = stereographic_n1(u_O7S_O);
   const array<double, 3> sweep_i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> sweep_j_E_O = {ROE[1], ROE[4], ROE[7]};
   array<double, 3> i_6_O;
-  tmp = Norm(r_O7S_O);
-  array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
-                              r_O7S_O[2] / tmp};
   const SwivelGeometry geometry = build_swivel_geometry(
       sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
   SwivelSweep sweep;
@@ -3670,25 +3683,24 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
 }
 
 double franka_swivel(const array<double, 7>& q) {
-  // swivel angle for a configuration q
+  // swivel angle for a configuration q using stereographic SEW parameterization
   array<Eigen::Matrix4d, 9> Ts;
   franka_fk_all_frames(Ts, q);
   array<double, 3> r4 = {Ts[3](0, 3), Ts[3](1, 3), Ts[3](2, 3) - d1};
   array<double, 3> r7 = {Ts[6](0, 3), Ts[6](1, 3), Ts[6](2, 3) - d1};
   array<double, 3> s4 = {Ts[3](0, 2), Ts[3](1, 2), Ts[3](2, 2)};
-  double tmp = sqrt(r7[1] * r7[1] + r7[0] * r7[0]);
+  double tmp = Norm(r7);
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: r7 is near zero";
     return NAN;
   }
-  array<double, 3> n1_O = {r7[1] / tmp, -r7[0] / tmp, 0};
+  array<double, 3> u_O7S_O = {r7[0] / tmp, r7[1] / tmp, r7[2] / tmp};
+  array<double, 3> n1_O = stereographic_n1(u_O7S_O);
   array<double, 3> n2_O;
   Cross_(r7, r4, n2_O);
   tmp = Dot(n2_O, s4);
   if (tmp < 0) n2_O = {-n2_O[0], -n2_O[1], -n2_O[2]};
-  tmp = Norm(r7);
-  return signed_angle(n1_O, n2_O,
-                      array<double, 3>{r7[0] / tmp, r7[1] / tmp, r7[2] / tmp});
+  return signed_angle(n1_O, n2_O, u_O7S_O);
 }
 
 // FUNCTIONS FOR JACOBIAN MATRIX
@@ -4469,22 +4481,21 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   // r_O7S_O = r_EO_O + r_OS_O + r_O7E_O = r_EO_O - (0,0,d1) - dE*k_E_O
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
                               r[2] - d1 - dE * k_E_O[2]};
-  double tmp = sqrt(r_O7S_O[1] * r_O7S_O[1] + r_O7S_O[0] * r_O7S_O[0]);
+  double tmp = Norm(r_O7S_O);
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: n1_O is undefined";
+    nanogeofik_log() << "ERROR: r_O7S_O is near zero";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
     }
     return 0;
   }
-  array<double, 3> n1_O = {r_O7S_O[1] / tmp, -r_O7S_O[0] / tmp, 0};
+  array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
+                              r_O7S_O[2] / tmp};
+  array<double, 3> n1_O = stereographic_n1(u_O7S_O);
   const array<double, 3> sweep_i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> sweep_j_E_O = {ROE[1], ROE[4], ROE[7]};
   array<double, 3> i_6_O;
-  tmp = Norm(r_O7S_O);
-  array<double, 3> u_O7S_O = {r_O7S_O[0] / tmp, r_O7S_O[1] / tmp,
-                              r_O7S_O[2] / tmp};
   const SwivelGeometry geometry = build_swivel_geometry(
       sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
   SwivelSweep sweep;

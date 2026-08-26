@@ -103,7 +103,8 @@ unsigned int franka_ik_q7(const std::array<double, 3>& r,
                           const double q1_sing = PI / 2);
 
 /**
- * @brief IK with swivel angle as free variable (numerical sweep).
+ * @brief IK with swivel angle as free variable (Stereographic SEW parameterization,
+ * Elias & Wen 2024).
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
  * (row-first format).
