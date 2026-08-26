@@ -25,6 +25,40 @@ enum class Frame : uint8_t {
   TCP = EndEffector,
 };
 
+/**
+ * @brief What a franka_J_ik_* solver writes to its outputs.
+ *
+ * Required, never defaulted: it decides whether `qsols` is meaningful on
+ * return. Under Output::JacobianOnly the joint angles are left as NaN, which
+ * is a silent trap if it was not what you meant.
+ */
+enum class Output : uint8_t {
+  JacobianOnly = 0,       // Fill Jsols; leave qsols filled with NaN.
+  JointsAndJacobian = 1,  // Fill both.
+};
+
+/**
+ * @brief Rarely-touched solver parameters, shared by every entry point so the
+ * signatures stay uniform. Each solver uses the subset that applies to it:
+ *
+ *   q1_sing        every solver
+ *   q7_sing        q4, q5, q6 (q7 and swivel parameterise q7 directly)
+ *   n_points,
+ *   n_fine_search  swivel only
+ *
+ * The defaults are the values the solvers used before this struct existed,
+ * with one deliberate change: franka_J_ik_swivel() previously defaulted
+ * n_points to 600 while franka_ik_swivel() used 500, so the same query got a
+ * different sweep resolution depending on whether you asked for Jacobians.
+ * Both now use 500.
+ */
+struct SolverTuning {
+  double q1_sing = PI / 2;  // fallback q1 at a shoulder (type-1) singularity
+  double q7_sing = 0.0;     // fallback q7 at a type-2 singularity
+  unsigned int n_points = 500;     // swivel coarse sweep points
+  unsigned int n_fine_search = 3;  // swivel refinement steps
+};
+
 // ============================================================================
 // Joint-only Inverse Kinematics Solvers
 // ============================================================================
@@ -36,36 +70,28 @@ enum class Frame : uint8_t {
  * (row-first format).
  * @param q4        joint angle of joint 4 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param q1_sing   [optional] emergency value of q1 in case of shoulder
- * singularity (type-1).
- * @param q7_sing   [optional] emergency value of q7 in case of type-2
- * singularity.
+ * @param tuning    [optional] singularity fallbacks and sweep resolution.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q4(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q4,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 
 /**
- * @brief IK with q5 as free variable (closed-form).
+ * @brief IK with q5 as free variable.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
  * (row-first format).
  * @param q5        joint angle of joint 5 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param q1_sing   [optional] emergency value of q1 in case of shoulder
- * singularity (type-1).
- * @param q7_sing   [optional] emergency value of q7 in case of type-2
- * singularity.
+ * @param tuning    [optional] singularity fallbacks and sweep resolution.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q5(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q5,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 
 /**
  * @brief IK with q6 as free variable.
@@ -74,17 +100,13 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
  * (row-first format).
  * @param q6        joint angle of joint 6 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param q1_sing   [optional] emergency value of q1 in case of shoulder
- * singularity (type-1).
- * @param q7_sing   [optional] emergency value of q7 in case of type-2
- * singularity.
+ * @param tuning    [optional] singularity fallbacks and sweep resolution.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q6(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q6,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 
 /**
  * @brief IK with q7 as free variable.
@@ -93,98 +115,95 @@ unsigned int franka_ik_q6(const std::array<double, 3>& r,
  * (row-first format).
  * @param q7        joint angle of joint 7 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param q1_sing   [optional] emergency value of q1 in case of shoulder
- * singularity (type-1).
+ * @param tuning    [optional] singularity fallbacks and sweep resolution.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q7(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q7,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2);
+                          const SolverTuning& tuning = {});
 
 /**
- * @brief IK with swivel angle as free variable (Stereographic SEW parameterization,
- * Elias & Wen 2024).
+ * @brief IK with swivel angle as free variable using stereographic SEW.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
  * (row-first format).
- * @param theta     swivel angle in radians.
+ * @param theta     swivel angle in radians (stereographic SEW
+ * parameterization).
  * @param qsols     std::array to store 8 solutions.
- * @param q1_sing   [optional] emergency value of q1 in case of shoulder
- * singularity (type-1).
- * @param n_points  [optional] number of coarse sweep points for q7.
- * @param n_fine_search [optional] number of fine refinement steps.
+ * @param tuning    [optional] singularity fallbacks and sweep resolution.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                               const std::array<double, 9>& ROE,
                               const double theta,
                               std::array<std::array<double, 7>, 8>& qsols,
-                              const double q1_sing = PI / 2,
-                              const unsigned int n_points = 500,
-                              const unsigned int n_fine_search = 3);
+                              const SolverTuning& tuning = {});
 
 // ============================================================================
 // Joint + Jacobian Inverse Kinematics Solvers
+//
+//   output       required; Output::JointsAndJacobian to fill qsols as well as
+//                Jsols, Output::JacobianOnly to skip the joint-angle recovery.
+//                Never defaulted -- under JacobianOnly qsols comes back NaN.
+//   Jacobian_ee  frame the Jacobian is expressed in.
 // ============================================================================
 
 /**
- * @brief IK with q4 as free variable, computing Jacobians and joint angles.
+ * @brief IK with q4 as free variable, computing Jacobians and, under
+ * Output::JointsAndJacobian, joint angles.
  */
 unsigned int franka_J_ik_q4(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double q4, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-    std::array<std::array<double, 7>, 8>& qsols,
-    const bool joint_angles = false,
-    const Frame Jacobian_ee = Frame::EndEffector, const double q1_sing = PI / 2,
-    const double q7_sing = 0);
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 
 /**
- * @brief IK with q5 as free variable (closed-form), computing Jacobians and
- * joint angles.
+ * @brief IK with q5 as free variable, computing Jacobians and, under
+ * Output::JointsAndJacobian, joint angles.
  */
 unsigned int franka_J_ik_q5(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double q5, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-    std::array<std::array<double, 7>, 8>& qsols,
-    const bool joint_angles = false,
-    const Frame Jacobian_ee = Frame::EndEffector, const double q1_sing = PI / 2,
-    const double q7_sing = 0);
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 
 /**
- * @brief IK with q6 as free variable, computing Jacobians and joint angles.
+ * @brief IK with q6 as free variable, computing Jacobians and, under
+ * Output::JointsAndJacobian, joint angles.
  */
 unsigned int franka_J_ik_q6(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double q6, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-    std::array<std::array<double, 7>, 8>& qsols,
-    const bool joint_angles = false,
-    const Frame Jacobian_ee = Frame::EndEffector, const double q1_sing = PI / 2,
-    const double q7_sing = 0);
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 
 /**
- * @brief IK with q7 as free variable, computing Jacobians and joint angles.
+ * @brief IK with q7 as free variable, computing Jacobians and, under
+ * Output::JointsAndJacobian, joint angles.
  */
 unsigned int franka_J_ik_q7(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double q7, std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-    std::array<std::array<double, 7>, 8>& qsols,
-    const bool joint_angles = false,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
     const Frame Jacobian_ee = Frame::EndEffector,
-    const double q1_sing = PI / 2);
+    const SolverTuning& tuning = {});
 
 /**
- * @brief IK with swivel angle as free variable, computing Jacobians and joint
- * angles.
+ * @brief IK with swivel angle as free variable, computing Jacobians and, under
+ * Output::JointsAndJacobian, joint angles.
  */
 unsigned int franka_J_ik_swivel(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double theta,
     std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-    std::array<std::array<double, 7>, 8>& qsols,
-    const bool joint_angles = false,
-    const Frame Jacobian_ee = Frame::EndEffector, const double q1_sing = PI / 2,
-    const unsigned int n_points = 600, const unsigned int n_fine_search = 3);
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 
 // ============================================================================
 // Kinematics and Jacobian Utilities
@@ -223,9 +242,10 @@ std::array<double, 7> J_to_q(const std::array<std::array<double, 6>, 7>& J,
                              const Frame ee = Frame::EndEffector);
 
 /**
- * @brief Calculates the swivel angle given the joint angles q.
+ * @brief Calculates the swivel angle given the joint angles q using
+ * stereographic SEW.
  * @param q         joint angles.
- * @return          swivel angle theta.
+ * @return          swivel angle theta in radians ([-pi, pi]).
  */
 double franka_swivel(const std::array<double, 7>& q);
 
@@ -239,3 +259,33 @@ double franka_swivel(const std::array<double, 7>& q);
 void nanogeofik_set_joint_limits(const std::array<double, 7>& lower,
                                  const std::array<double, 7>& upper);
 
+/**
+ * @brief Returns the current thread-local joint limits.
+ */
+void nanogeofik_get_joint_limits(std::array<double, 7>& lower,
+                                 std::array<double, 7>& upper);
+
+/**
+ * @brief Returns the factory default Franka joint limits.
+ */
+void nanogeofik_get_default_joint_limits(std::array<double, 7>& lower,
+                                         std::array<double, 7>& upper);
+
+/**
+ * @brief Resets the current thread's joint limits back to factory defaults.
+ */
+void nanogeofik_reset_joint_limits();
+
+/**
+ * @brief Enables or disables joint limit checking and NaN invalidation on the
+ * calling thread. When enabled (default), angles exceeding joint limits are
+ * replaced with NAN. When disabled, solvers return the raw mathematical joint
+ * angles without NaN substitution.
+ */
+void nanogeofik_set_check_joint_limits(const bool enable);
+
+/**
+ * @brief Returns whether joint limit checking is currently enabled on the
+ * calling thread.
+ */
+bool nanogeofik_get_check_joint_limits();

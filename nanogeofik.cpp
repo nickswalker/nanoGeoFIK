@@ -363,12 +363,15 @@ struct JointLimits {
 };
 
 // The object is `thread_local` so each thread carries its own limit
-// configuration; a thread must call nanogeofik_set_joint_limits itself to change
-// its limits. This lets concurrent threads solve safely without locking.
-thread_local JointLimits g_joint_limits = {
+// configuration; a thread must call nanogeofik_set_joint_limits itself to
+// change its limits. This lets concurrent threads solve safely without locking.
+constexpr JointLimits kDefaultJointLimits = {
     {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973},
     {2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973},
     {0.0, 0.0, 0.0, -1.5708, 0.0, 1.8675, 0.0}};
+
+thread_local JointLimits g_joint_limits = kDefaultJointLimits;
+static thread_local bool g_check_joint_limits = true;
 
 // Resolve the thread's limits once; callers that need several of them should
 // hold on to the reference rather than touching the thread_local repeatedly.
@@ -383,6 +386,26 @@ void nanogeofik_set_joint_limits(const array<double, 7>& lower,
     limits.middle[i] = 0.5 * (lower[i] + upper[i]);
   }
 }
+
+void nanogeofik_get_joint_limits(array<double, 7>& lower,
+                                 array<double, 7>& upper) {
+  lower = g_joint_limits.lower;
+  upper = g_joint_limits.upper;
+}
+
+void nanogeofik_get_default_joint_limits(array<double, 7>& lower,
+                                         array<double, 7>& upper) {
+  lower = kDefaultJointLimits.lower;
+  upper = kDefaultJointLimits.upper;
+}
+
+void nanogeofik_reset_joint_limits() { g_joint_limits = kDefaultJointLimits; }
+
+void nanogeofik_set_check_joint_limits(const bool enable) {
+  g_check_joint_limits = enable;
+}
+
+bool nanogeofik_get_check_joint_limits() { return g_check_joint_limits; }
 
 static array<double, 3> Cross(const array<double, 3>& u,
                               const array<double, 3>& v) {
@@ -565,10 +588,14 @@ static void check_limits(array<double, 7>& q, int n) {
                      : nanogeofik_atan::atan2(sin(centered), cos(centered));
     }
     q[i] = limits.middle[i] + centered;
-    if (q[i] < limits.lower[i])
-      q[i] = q[i] >= limits.lower[i] - JOINT_LIMIT_TOL ? limits.lower[i] : NAN;
-    else if (q[i] > limits.upper[i])
-      q[i] = q[i] <= limits.upper[i] + JOINT_LIMIT_TOL ? limits.upper[i] : NAN;
+    if (g_check_joint_limits) {
+      if (q[i] < limits.lower[i])
+        q[i] =
+            q[i] >= limits.lower[i] - JOINT_LIMIT_TOL ? limits.lower[i] : NAN;
+      else if (q[i] > limits.upper[i])
+        q[i] =
+            q[i] <= limits.upper[i] + JOINT_LIMIT_TOL ? limits.upper[i] : NAN;
+    }
   }
 }
 
@@ -961,7 +988,8 @@ NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q7(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q7,
                           array<array<double, 7>, 8>& qsols,
-                          const double q1_sing) {
+                          const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
   // IK with q7 as free variable
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O
@@ -1081,7 +1109,9 @@ NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
                           array<array<double, 7>, 8>& qsols,
-                          const double q1_sing, const double q7_sing) {
+                          const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // IK with q4 as free variable
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -1099,7 +1129,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
+    return franka_ik_q7(r, ROE, q7_sing, qsols, SolverTuning{q1_sing});
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
                               r_ES_O[2] - dE * ROE[8]};
   array<double, 3> r_O7S_E = {
@@ -1347,7 +1377,9 @@ NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q6,
                           array<array<double, 7>, 8>& qsols,
-                          const double q1_sing, const double q7_sing) {
+                          const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // IK with q6 as free variable
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -1366,7 +1398,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
+    return franka_ik_q7(r, ROE, q7_sing, qsols, SolverTuning{q1_sing});
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Wrist nearly parallel to k_E: the closed form below divides by sin(q6),
@@ -2278,10 +2310,13 @@ static bool assemble_q5_arm(const Q5Root& root, const array<double, 3>& i_E_O,
   return true;
 }
 
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q5(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q5,
                           array<array<double, 7>, 8>& qsols,
-                          const double q1_sing, const double q7_sing) {
+                          const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // See "FUNCTIONS FOR Q5 LOCKING" above for the geometry. INPUT/OUTPUT
   // conventions as franka_ik_q6().
@@ -2296,7 +2331,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                             r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, q1_sing);
+    return franka_ik_q7(r, ROE, q7_sing, qsols, SolverTuning{q1_sing});
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
@@ -2410,9 +2445,9 @@ struct SwivelGeometry {
 };
 
 // Stereographic reference normal (Elias & Wen, 2024).
-// Places the single algorithmic singularity ray at -z (pointing straight down into
-// the robot base/table, 100% outside the reachable workspace).
-// With e_t = [0, 0, 1] and e_r = [0, 1, 0]:
+// Places the single algorithmic singularity ray at -z (pointing straight down
+// into the robot base/table, 100% outside the reachable workspace). With e_t =
+// [0, 0, 1] and e_r = [0, 1, 0]:
 //   n1(u) = e_r - (u . e_r)/(1 + u_z) * (u + e_t)
 static inline array<double, 3> stereographic_n1(const array<double, 3>& u) {
   const double denom = 1.0 + u[2];
@@ -3624,8 +3659,10 @@ NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_swivel(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
                               array<array<double, 7>, 8>& qsols,
-                              const double q1_sing, const unsigned int n_points,
-                              const unsigned int n_fine_search) {
+                              const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
+  const unsigned int n_points = tuning.n_points;
+  const unsigned int n_fine_search = tuning.n_fine_search;
   // IK with swivel angle as free variable (numerical)
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -3646,6 +3683,10 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
                               r[2] - d1 - dE * k_E_O[2]};
   double tmp = Norm(r_O7S_O);
+  if (tmp > b1 + b2 + a7) {
+    for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
+    return 0;
+  }
   if (tmp < SING_TOL) {
     nanogeofik_log() << "ERROR: r_O7S_O is near zero";
     for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -3711,8 +3752,10 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q7,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const Frame Jacobian_ee,
-                            const double q1_sing) {
+                            const Output output, const Frame Jacobian_ee,
+                            const SolverTuning& tuning) {
+  const bool joint_angles = (output == Output::JointsAndJacobian);
+  const double q1_sing = tuning.q1_sing;
   // IK to calculate Jacobian and joint angles with q7 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -3834,8 +3877,11 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q4,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const Frame Jacobian_ee,
-                            const double q1_sing, const double q7_sing) {
+                            const Output output, const Frame Jacobian_ee,
+                            const SolverTuning& tuning) {
+  const bool joint_angles = (output == Output::JointsAndJacobian);
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // IK to calculate Jacobian and joint angles with q4 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -3858,8 +3904,8 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
-                          Jacobian_ee, q1_sing);
+    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
+                          SolverTuning{q1_sing});
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
                               r_ES_O[2] - dE * ROE[8]};
   array<double, 3> r_O7S_E = {
@@ -4117,8 +4163,11 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q6,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const Frame Jacobian_ee,
-                            const double q1_sing, const double q7_sing) {
+                            const Output output, const Frame Jacobian_ee,
+                            const SolverTuning& tuning) {
+  const bool joint_angles = (output == Output::JointsAndJacobian);
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // IK to calculate Jacobian and joint angles with q6 as free variable.
   // INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -4141,8 +4190,8 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
-                          Jacobian_ee, q1_sing);
+    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
+                          SolverTuning{q1_sing});
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Parallel branch first in the near-parallel sliver (see franka_ik_q6):
@@ -4294,12 +4343,16 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   return 2 * assembled_sols;
 }
 
+NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             const array<double, 9>& ROE, const double q5,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
-                            const bool joint_angles, const Frame Jacobian_ee,
-                            const double q1_sing, const double q7_sing) {
+                            const Output output, const Frame Jacobian_ee,
+                            const SolverTuning& tuning) {
+  const bool joint_angles = (output == Output::JointsAndJacobian);
+  const double q1_sing = tuning.q1_sing;
+  const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // Same geometry and conventions as franka_ik_q5(); Jacobians are saved as
   // a byproduct of the screw axes, like in the other J solvers.
@@ -4314,8 +4367,8 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, joint_angles,
-                          Jacobian_ee, q1_sing);
+    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
+                          SolverTuning{q1_sing});
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
@@ -4451,10 +4504,12 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 const array<double, 9>& ROE, const double theta,
                                 array<array<array<double, 6>, 7>, 8>& Jsols,
                                 array<array<double, 7>, 8>& qsols,
-                                const bool joint_angles,
-                                const Frame Jacobian_ee, const double q1_sing,
-                                const unsigned int n_points,
-                                const unsigned int n_fine_search) {
+                                const Output output, const Frame Jacobian_ee,
+                                const SolverTuning& tuning) {
+  const bool joint_angles = (output == Output::JointsAndJacobian);
+  const double q1_sing = tuning.q1_sing;
+  const unsigned int n_points = tuning.n_points;
+  const unsigned int n_fine_search = tuning.n_fine_search;
   // IK to calculate Jacobian and joint angles with swivel angle as free
   // variable (numerical). INPUT: r = r_EO_O, position of frame E in frame O
   //        ROE, orientation of frame E in frame O (row-first format)
@@ -4482,6 +4537,13 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   array<double, 3> r_O7S_O = {r[0] - dE * k_E_O[0], r[1] - dE * k_E_O[1],
                               r[2] - d1 - dE * k_E_O[2]};
   double tmp = Norm(r_O7S_O);
+  if (tmp > b1 + b2 + a7) {
+    for (int i = 0; i < 8; ++i) {
+      fill(qsols[i].begin(), qsols[i].end(), NAN);
+      for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
+    }
+    return 0;
+  }
   if (tmp < SING_TOL) {
     nanogeofik_log() << "ERROR: r_O7S_O is near zero";
     for (int i = 0; i < 8; ++i) {

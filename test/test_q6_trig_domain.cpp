@@ -52,6 +52,7 @@ int main() {
 
   unsigned int count = franka_ik_q6(r, roe, q[5], solutions);
   require_pose_valid("franka_ik_q6", solutions, count, target);
-  count = franka_J_ik_q6(r, roe, q[5], jacobians, solutions, true);
+  count = franka_J_ik_q6(r, roe, q[5], jacobians, solutions,
+                         Output::JointsAndJacobian);
   require_pose_valid("franka_J_ik_q6", solutions, count, target);
 }

@@ -118,7 +118,8 @@ int main() {
     // Jacobian variant: same joint angles, consistent Jacobians.
     std::array<std::array<std::array<double, 6>, 7>, 8> jsols;
     const unsigned int jcount =
-        franka_J_ik_q5(r, roe, q[4], jsols, qsols, true, Frame::EndEffector);
+        franka_J_ik_q5(r, roe, q[4], jsols, qsols, Output::JointsAndJacobian,
+                       Frame::EndEffector);
     validate_solutions("franka_J_ik_q5", qsols, jcount, target, q[4]);
     if (!contains(qsols, jcount, q)) {
       std::cerr << "trial " << trial << ": J-variant lost source config\n";

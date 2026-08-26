@@ -162,7 +162,8 @@ int main() {
     std::array<std::array<std::array<double, 6>, 7>, 8> jsols;
     std::array<std::array<double, 7>, 8> qsols;
     const unsigned int count =
-        franka_J_ik_q7(r, roe, q[6], jsols, qsols, true, Frame::EndEffector);
+        franka_J_ik_q7(r, roe, q[6], jsols, qsols, Output::JointsAndJacobian,
+                       Frame::EndEffector);
     validate_solutions("franka_J_ik_q7", qsols, count, target, q[6]);
     if (!contains(qsols, count, q)) {
       std::cerr << "J variant lost source configuration\n";

@@ -2,9 +2,9 @@
 
 **nanoGeoFIK** is a high-performance fork of [**GeoFIK** (**Geo**metric **F**ranka **IK**)](https://github.com/PabloLopezCustodio/GeoFIK), an analytical geometric solver for the inverse kinematics (IK) of the Franka arm. It provides:
 
-* **5x–8x single-thread speedups**, bringing analytical joint solves from microseconds down to ~220–760 nanoseconds and the numerical swivel sweep from ~56 µs to ~9.7 µs
-* Complete thread-safety with zero global state
+* **5x–8x single-thread speedups**, bringing analytical joint solves from microseconds down to ~220–760 nanoseconds and the numerical swivel solve from ~56 µs to ~9.7 µs
 * A new closed-form analytical solver for [$q_5$](#franka_ik_q5)
+* Complete thread-safety with zero global state
 * **Singularity-free Stereographic SEW (Shoulder-Elbow-Wrist)** parameterization (Elias & Wen, 2024), eliminating vertical overhead algorithmic singularities and $180^\circ$ joint angle flips across the reachable workspace
 
 GeoFIK and nanoGeoFIK have the following advantages over other solvers:
@@ -15,6 +15,43 @@ GeoFIK and nanoGeoFIK have the following advantages over other solvers:
 * All singularities are detected and handled efficiently using screw theory. The user can provide singularity fallback values of joint angles to resolve singularities.
 
 For detailed information about the geometric formulations, tests, and experiments, see the original GeoFIK paper[^1].
+
+### Minimal Example
+
+Consider an IK problem with target end-effector pose given by ${}^O_E \mathbf{T}$:
+
+```cpp
+TOE = [[ 0.3522750000000002  0.8334980991082203  0.4256560000000001 -0.26617644]
+       [-0.6332361000000003 -0.12262271641620001 0.764183            0.31984145]
+       [ 0.6891402000000002 -0.5387433117066003  0.48460420000000004 0.76295964]
+       [ 0.                  0.                  0.                  1.       ]]
+```
+
+and a specified fourth joint angle $q_4 = -2.3402$ rad. The following code calls the solver:
+
+```cpp
+#include <iostream>
+#include <array>
+#include "nanogeofik.h"
+
+int main() {
+  std::array<double, 9> ROE = {
+     0.3522750000000002,  0.8334980991082203,  0.4256560000000001,
+    -0.6332361000000003, -0.12262271641620001, 0.764183,
+     0.6891402000000002, -0.5387433117066003,  0.48460420000000004
+  };
+  std::array<double, 3> r = {-0.26617644, 0.31984145, 0.76295964};
+  double q4 = -2.3402;
+
+  std::array<std::array<double, 7>, 8> qsols;
+  unsigned int nsols = franka_ik_q4(r, ROE, q4, qsols);
+
+  std::cout << "Found " << nsols << " valid solutions." << std::endl;
+  return 0;
+}
+```
+
+The solutions are written into `qsols`. `NAN` is assigned to joint angles that exceed joint limits, and to entire rows for branches that cannot be assembled.
 
 ## Comparison vs Original GeoFIK
 
@@ -136,16 +173,14 @@ unsigned int franka_ik_q4(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE,
                           const double q4,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_4$ as the free redundancy parameter, generating candidate joint angle solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q4` joint angle of joint 4 (radians).
 * `qsols` array to store up to 8 solutions.
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ in case of type-2 singularity[^1] (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -157,8 +192,7 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE,
                           const double q5,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_5$ as the free redundancy parameter in **closed form**. Locking $q_5$ couples the elbow-triangle angle with the wrist-cone angle, and the exact identities $\sin(q_5)=s_{6z}/\sin(\alpha_2)$ and $\cos(q_5)=-s_{6y}\cos(\gamma)$ (frame $C$ as defined in the paper[^1]) reduce the problem to a single scalar equation in the wrist-circle angle $\delta=\pi/4-q_7$.
 
@@ -175,8 +209,7 @@ with $\sigma=\pm1$ selecting the elbow assembly. Squaring twice removes both rem
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q5` joint angle of joint 5 (radians).
 * `qsols` array to store up to 8 solutions.
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ used when axis 7 passes through the shoulder (type-2 singularity[^1]): there the self-motion does not change $q_5$, so the problem is handed to the $q_7$ solver (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -188,16 +221,14 @@ unsigned int franka_ik_q6(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE,
                           const double q6,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2,
-                          const double q7_sing = 0);
+                          const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_6$ as the free redundancy parameter, generating candidate joint angle solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q6` joint angle of joint 6 (radians).
 * `qsols` array to store up to 8 solutions.
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ in case of type-2 singularity[^1] (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -209,14 +240,14 @@ unsigned int franka_ik_q7(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE,
                           const double q7,
                           std::array<std::array<double, 7>, 8>& qsols,
-                          const double q1_sing = PI / 2);
+                          const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_7$ as the free redundancy parameter, generating candidate joint angle solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q7` joint angle of joint 7 (radians). 
 * `qsols` array to store up to 8 solutions.
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -225,21 +256,17 @@ Solves the IK with $q_7$ as the free redundancy parameter, generating candidate 
 
 ```cpp
 unsigned int franka_ik_swivel(const std::array<double, 3>& r,
-                              const std::array<double, 9>& ROE,
-                              const double theta,
-                              std::array<std::array<double, 7>, 8>& qsols,
-                              const double q1_sing = PI / 2,
-                              const unsigned int n_points = 500,
-                              const unsigned int n_fine_search = 3);
+                          const std::array<double, 9>& ROE,
+                          const double theta,
+                          std::array<std::array<double, 7>, 8>& qsols,
+                          const SolverTuning& tuning = {});
 ```
-Solves the IK with the swivel angle $\theta$ as the free redundancy parameter. While no closed-form solution exists for arbitrary swivel angles, nanoGeoFIK accelerates the search by projecting the signed swivel error directly onto the shoulder-wrist axis with scalar vector arithmetic (avoiding intermediate frame constructions per sample). The $q_7$ search space is evaluated in 8-lane SIMD batches (with runtime dispatch for AVX2 and AVX-512), and detected zero-crossings are isolated via $O(1)$ local polynomial interpolation.
+Solves the IK with the swivel angle $\theta$ as the free redundancy parameter. While no closed-form solution exists for arbitrary swivel angles, nanoGeoFIK accelerates the search by projecting the signed swivel error directly onto the shoulder-wrist axis with scalar vector arithmetic. The $q_7$ search space is evaluated in 8-lane SIMD batches (with runtime dispatch for AVX2 and AVX-512), and detected zero-crossings are isolated via $O(1)$ local polynomial interpolation.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
-* `theta` swivel angle in radians (see geometric definition[^1]).
+* `theta` swivel angle in radians, parameterized via stereographic SEW (Elias & Wen, 2024[^2]).
 * `qsols` array to store up to 8 solutions.
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `n_points` [optional] number of coarse sweep samples for $q_7$ (default 500).
-* `n_fine_search` [optional] number of fine refinement steps (default 3).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -255,15 +282,13 @@ The following functions include the optional parameter `Jacobian_ee` which speci
 #### `franka_J_ik_q4`
 
 ```cpp
-unsigned int franka_J_ik_q4(const std::array<double, 3>& r,
-                            const std::array<double, 9>& ROE,
-                            const double q4,
-                            std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-                            std::array<std::array<double, 7>, 8>& qsols,
-                            const bool joint_angles = false,
-                            const Frame Jacobian_ee = Frame::EndEffector,
-                            const double q1_sing = PI / 2,
-                            const double q7_sing = 0);
+unsigned int franka_J_ik_q4(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double q4,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_4$ as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
@@ -271,10 +296,9 @@ Solves the IK with $q_4$ as the free redundancy parameter, generating the Jacobi
 * `q4` joint angle of joint 4 (radians).
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
-* `joint_angles` [optional] if `false`, only Jacobians are computed. If `true`, both Jacobians and joint angles are returned (default: `false`).
+* `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ in case of type-2 singularity[^1] (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -282,15 +306,13 @@ Solves the IK with $q_4$ as the free redundancy parameter, generating the Jacobi
 #### `franka_J_ik_q5`
 
 ```cpp
-unsigned int franka_J_ik_q5(const std::array<double, 3>& r,
-                            const std::array<double, 9>& ROE,
-                            const double q5,
-                            std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-                            std::array<std::array<double, 7>, 8>& qsols,
-                            const bool joint_angles = false,
-                            const Frame Jacobian_ee = Frame::EndEffector,
-                            const double q1_sing = PI / 2,
-                            const double q7_sing = 0);
+unsigned int franka_J_ik_q5(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double q5,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_5$ as the free redundancy parameter in closed form, generating the Jacobians and (optionally) the joint angles of all solutions. Same geometry and conventions as `franka_ik_q5`; Jacobians emerge from the screw axes at no extra cost.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
@@ -298,10 +320,9 @@ Solves the IK with $q_5$ as the free redundancy parameter in closed form, genera
 * `q5` joint angle of joint 5 (radians).
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
-* `joint_angles` [optional] if `false`, only Jacobians are computed. If `true`, both Jacobians and joint angles are returned (default: `false`).
+* `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ in case of type-2 singularity[^1] (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -309,15 +330,13 @@ Solves the IK with $q_5$ as the free redundancy parameter in closed form, genera
 #### `franka_J_ik_q6`
 
 ```cpp
-unsigned int franka_J_ik_q6(const std::array<double, 3>& r,
-                            const std::array<double, 9>& ROE,
-                            const double q6,
-                            std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-                            std::array<std::array<double, 7>, 8>& qsols,
-                            const bool joint_angles = false,
-                            const Frame Jacobian_ee = Frame::EndEffector,
-                            const double q1_sing = PI / 2,
-                            const double q7_sing = 0);
+unsigned int franka_J_ik_q6(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double q6,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_6$ as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
@@ -325,10 +344,9 @@ Solves the IK with $q_6$ as the free redundancy parameter, generating the Jacobi
 * `q6` joint angle of joint 6 (radians).
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
-* `joint_angles` [optional] if `false`, only Jacobians are computed. If `true`, both Jacobians and joint angles are returned (default: `false`).
+* `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `q7_sing` [optional] fallback angle for $q_7$ in case of type-2 singularity[^1] (default: 0).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -336,14 +354,13 @@ Solves the IK with $q_6$ as the free redundancy parameter, generating the Jacobi
 #### `franka_J_ik_q7`
 
 ```cpp
-unsigned int franka_J_ik_q7(const std::array<double, 3>& r,
-                            const std::array<double, 9>& ROE,
-                            const double q7,
-                            std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-                            std::array<std::array<double, 7>, 8>& qsols,
-                            const bool joint_angles = false,
-                            const Frame Jacobian_ee = Frame::EndEffector,
-                            const double q1_sing = PI / 2);
+unsigned int franka_J_ik_q7(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double q7,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_7$ as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
@@ -351,9 +368,9 @@ Solves the IK with $q_7$ as the free redundancy parameter, generating the Jacobi
 * `q7` joint angle of joint 7 (radians).
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
-* `joint_angles` [optional] if `false`, only Jacobians are computed. If `true`, both Jacobians and joint angles are returned (default: `false`).
+* `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -361,28 +378,23 @@ Solves the IK with $q_7$ as the free redundancy parameter, generating the Jacobi
 #### `franka_J_ik_swivel`
 
 ```cpp
-unsigned int franka_J_ik_swivel(const std::array<double, 3>& r,
-                                const std::array<double, 9>& ROE,
-                                const double theta,
-                                std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
-                                std::array<std::array<double, 7>, 8>& qsols,
-                                const bool joint_angles = false,
-                                const Frame Jacobian_ee = Frame::EndEffector,
-                                const double q1_sing = PI / 2,
-                                const unsigned int n_points = 600,
-                                const unsigned int n_fine_search = 3);
+unsigned int franka_J_ik_swivel(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double theta,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 ```
 Solves the IK with the swivel angle as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions. Uses the same SIMD-accelerated scalar projection sweep as `franka_ik_swivel`.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
-* `theta` swivel angle in radians (see geometric definition[^1]).
+* `theta` swivel angle in radians, parameterized via stereographic SEW (Elias & Wen, 2024[^2]).
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
-* `joint_angles` [optional] if `false`, only Jacobians are computed. If `true`, both Jacobians and joint angles are returned (default: `false`).
+* `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
-* `q1_sing` [optional] fallback angle for $q_1$ in case of shoulder singularity (type-1 singularity[^1], default: $\pi/2$).
-* `n_points` [optional] number of coarse sweep samples for $q_7$ (default 600).
-* `n_fine_search` [optional] number of fine refinement steps (default 3).
+* `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
 
@@ -438,9 +450,14 @@ Returns the joint angles given a Jacobian transpose matrix and orientation of th
 ```cpp
 double franka_swivel(const std::array<double, 7>& q);
 ```
-Calculates the swivel angle $\theta$ given the joint angles $q$.
-* `q` joint angles (radians).
-* **Returns**: swivel angle $\theta \in [-\pi, \pi]$ in radians (see geometric definition[^1]).
+Calculates the swivel angle $\theta$ for a given joint configuration $q$ using the stereographic SEW (shoulder-elbow-wrist) parameterization (Elias & Wen, 2024[^2]).
+
+The swivel angle $\theta \in [-\pi, \pi]$ defines the rotation of the elbow circle around the shoulder-to-wrist axis $\mathbf{u}_{O_7S}$. A reference normal $\mathbf{n}_1$ is constructed via conformal stereographic projection from the south pole $(-z)$, placing the single mathematical projection ray pointing vertically downward into the robot's base/table where it is physically unreachable. This eliminates the algorithmic singularities and $180^\circ$ phase flips that occur when crossing the vertical axis in conventional cylindrical SEW representations.
+
+* `q` joint angles in radians ($[q_1, q_2, \dots, q_7]$).
+* **Returns**: swivel angle $\theta \in [-\pi, \pi]$ in radians.
+* Forms an exact roundtrip pair with [`franka_ik_swivel`](#franka_ik_swivel) and [`franka_J_ik_swivel`](#franka_j_ik_swivel): passing a valid solution `qsols[i]` back into `franka_swivel` reproduces the input $\theta$ to numerical precision.
+* **Cost**: ~118 ns (one forward kinematics pass to extract elbow axis $\mathbf{s}_4$ and wrist position $\mathbf{r}_7$).
 
 ---
 
@@ -455,6 +472,40 @@ Configures thread-local lower and upper joint limits (in radians) for subsequent
 
 ---
 
+<a id="solver-tuning"></a>
+### Solver Tuning
+
+Rarely-touched parameters are folded into one defaulted struct, shared by
+every entry point.
+
+```cpp
+struct SolverTuning {
+  double q1_sing = PI / 2;         // fallback q1 at a shoulder (type-1) singularity
+  double q7_sing = 0.0;            // fallback q7 at a type-2 singularity
+  unsigned int n_points = 500;     // swivel coarse sweep points
+  unsigned int n_fine_search = 3;  // swivel refinement steps
+};
+
+franka_ik_q5(r, ROE, q5, qsols, SolverTuning{PI / 2, 0.3});
+franka_ik_swivel(r, ROE, theta, qsols, SolverTuning{PI / 2, 0, 600, 5});
+```
+
+Each solver uses the subset that applies to it: `q1_sing` everywhere,
+`q7_sing` for q4/q5/q6, `n_points`/`n_fine_search` for swivel only.
+
+
+### Jacobian Output Mode (`Output`)
+
+```cpp
+enum class Output : uint8_t {
+  JacobianOnly = 0,       // Fill Jsols; leave qsols filled with NaN.
+  JointsAndJacobian = 1,  // Fill both.
+};
+```
+
+Required on every `franka_J_ik_*` call. Under `Output::JacobianOnly` the joint
+angles come back NaN. Calls that only compute the jacobian are about 3x faster!
+
 ## Examples
 
 The file `example_nanogeofik.cpp` demonstrates how to include nanoGeoFIK and call each of the solvers. For peak performance, compile with `-O3` and native architecture optimizations:
@@ -462,43 +513,6 @@ The file `example_nanogeofik.cpp` demonstrates how to include nanoGeoFIK and cal
 ```bash
 clang++ -std=c++17 -O3 -march=native -I/usr/include/eigen3 example_nanogeofik.cpp nanogeofik.cpp -o example_nanogeofik
 ```
-
-### Minimal Example
-
-Consider an IK problem with target end-effector pose given by ${}^O_E \mathbf{T}$:
-
-```cpp
-TOE = [[ 0.3522750000000002  0.8334980991082203  0.4256560000000001 -0.26617644]
-       [-0.6332361000000003 -0.12262271641620001 0.764183            0.31984145]
-       [ 0.6891402000000002 -0.5387433117066003  0.48460420000000004 0.76295964]
-       [ 0.                  0.                  0.                  1.       ]]
-```
-
-and a specified fourth joint angle $q_4 = -2.3402$ rad. The following code calls the solver:
-
-```cpp
-#include <iostream>
-#include <array>
-#include "nanogeofik.h"
-
-int main() {
-  std::array<double, 9> ROE = {
-     0.3522750000000002,  0.8334980991082203,  0.4256560000000001,
-    -0.6332361000000003, -0.12262271641620001, 0.764183,
-     0.6891402000000002, -0.5387433117066003,  0.48460420000000004
-  };
-  std::array<double, 3> r = {-0.26617644, 0.31984145, 0.76295964};
-  double q4 = -2.3402;
-
-  std::array<std::array<double, 7>, 8> qsols;
-  unsigned int nsols = franka_ik_q4(r, ROE, q4, qsols);
-
-  std::cout << "Found " << nsols << " valid solutions." << std::endl;
-  return 0;
-}
-```
-
-The solutions are written into `qsols`. `NAN` is assigned to joint angles that exceed joint limits, and to entire rows for branches that cannot be assembled.
 
 ## Cite this work
 

@@ -19,8 +19,8 @@ int main() {
                                      target(2, 0), target(2, 1), target(2, 2)};
   std::array<std::array<double, 7>, 8> solutions;
   std::array<std::array<std::array<double, 6>, 7>, 8> jacobians;
-  const unsigned int count =
-      franka_J_ik_q7(r, roe, q[6], jacobians, solutions, true);
+  const unsigned int count = franka_J_ik_q7(r, roe, q[6], jacobians, solutions,
+                                            Output::JointsAndJacobian);
 
   for (unsigned int i = 0; i < count; ++i) {
     bool finite = true;

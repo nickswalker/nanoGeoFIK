@@ -55,7 +55,7 @@ void check_band(const char* label, const std::array<double, 7>& q,
   }
 
   franka_J_ik_q6(position(target), rotation(target), q[5], jacobians, solutions,
-                 true);
+                 Output::JointsAndJacobian);
   const double jacobian_error = best_pose_error(solutions, target);
   if (!std::isfinite(jacobian_error) || jacobian_error > tolerance) {
     std::cerr << "franka_J_ik_q6 " << label << ": q6=" << q[5]

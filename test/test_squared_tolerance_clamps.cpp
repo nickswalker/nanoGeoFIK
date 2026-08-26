@@ -51,7 +51,8 @@ int main() {
   auto roe = rotation(target);
   unsigned int count = franka_ik_q6(r, roe, q6_parallel[5], solutions);
   require_pose_valid("franka_ik_q6", solutions, count, target);
-  count = franka_J_ik_q6(r, roe, q6_parallel[5], jacobians, solutions, true);
+  count = franka_J_ik_q6(r, roe, q6_parallel[5], jacobians, solutions,
+                         Output::JointsAndJacobian);
   require_pose_valid("franka_J_ik_q6", solutions, count, target);
 
   const std::array<double, 7> swivel = {
@@ -62,7 +63,7 @@ int main() {
   target = franka_fk(swivel);
   r = position(target);
   roe = rotation(target);
-  count = franka_ik_swivel(r, roe, franka_swivel(swivel), solutions, PI / 2,
-                           600, 3);
+  count = franka_ik_swivel(r, roe, franka_swivel(swivel), solutions,
+                           SolverTuning{PI / 2, 0, 600, 3});
   require_pose_valid("franka_ik_swivel", solutions, count, target);
 }

@@ -81,7 +81,7 @@ int main() {
     const double q7_emergency = 0.35;
     std::array<std::array<double, 7>, 8> qsols;
     const unsigned int count =
-        franka_ik_q5(r, roe, 0.0, qsols, PI / 2, q7_emergency);
+        franka_ik_q5(r, roe, 0.0, qsols, SolverTuning{PI / 2, q7_emergency});
     require(count > 0, "type-2 singularity delegation returned nothing");
     for (unsigned int i = 0; i < count; ++i) {
       bool finite = true;
@@ -128,8 +128,8 @@ int main() {
       const std::array<double, 9> roe = row_major_rotation(target);
       std::array<std::array<std::array<double, 6>, 7>, 8> jsols;
       std::array<std::array<double, 7>, 8> qsols;
-      const unsigned int count =
-          franka_J_ik_q5(r, roe, q[4], jsols, qsols, false, Frame::EndEffector);
+      const unsigned int count = franka_J_ik_q5(
+          r, roe, q[4], jsols, qsols, Output::JacobianOnly, Frame::EndEffector);
       unsigned int finite_jsols = 0;
       for (unsigned int i = 0; i < count; i += 2) {
         bool finite = std::isfinite(jsols[i][0][0]);
