@@ -89,9 +89,7 @@ constexpr double SHOULDER_SING_TOL = 1e-8;
 // The closed-form q6 construction divides by sin(q6): its cone step
 // subtracts two O(a7/sin(q6)) quantities whose difference is O(sin(q6)), so
 // below |sin(q6)| ~ SING_TOL it carries only ~5 significant digits while the
-// parallel construction stays exact. The parallel branch therefore runs
-// first across the whole sliver; it can fail to assemble for individual
-// poses, which fall through to the closed form so coverage never regresses.
+// parallel construction stays exact.
 constexpr double WRIST_PARALLEL_TOL = 1e-5;
 
 // Inverse-trig domain clamps are for floating-point overshoot only. A looser

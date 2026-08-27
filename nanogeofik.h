@@ -28,9 +28,6 @@ enum class Frame : uint8_t {
 /**
  * @brief What a franka_J_ik_* solver writes to its outputs.
  *
- * Required, never defaulted: it decides whether `qsols` is meaningful on
- * return. Under Output::JacobianOnly the joint angles are left as NaN, which
- * is a silent trap if it was not what you meant.
  */
 enum class Output : uint8_t {
   JacobianOnly = 0,       // Fill Jsols; leave qsols filled with NaN.
@@ -90,11 +87,6 @@ constexpr JointLimits kFr3JointLimits = {
  *   custom_limits,
  *   check_joint_limits  every solver
  *
- * The defaults are the values the solvers used before this struct existed,
- * with one deliberate change: franka_J_ik_swivel() previously defaulted
- * n_points to 600 while franka_ik_swivel() used 500, so the same query got a
- * different sweep resolution depending on whether you asked for Jacobians.
- * Both now use 500.
  */
 struct SolverTuning {
   double q1_sing = PI / 2;  // fallback q1 at a shoulder (type-1) singularity
