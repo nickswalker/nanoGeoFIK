@@ -38,6 +38,47 @@ enum class Output : uint8_t {
 };
 
 /**
+ * @brief Robot model / limit preset for compile-time limit optimization.
+ */
+enum class LimitPreset : uint8_t {
+  Panda = 0,  // Franka Emika Panda / FER limits (compile-time optimized)
+  FR3,        // Franka Research 3 limits (compile-time optimized)
+  Custom,     // User-supplied custom limits from SolverTuning::custom_limits
+  None,       // Skip joint limit checks and clipping entirely
+};
+
+/**
+ * @brief Joint position limits for all 7 Franka joints [rad].
+ */
+struct JointLimits {
+  std::array<double, 7> lower{};
+  std::array<double, 7> upper{};
+  std::array<double, 7> middle{};
+
+  constexpr JointLimits() = default;
+  constexpr JointLimits(const std::array<double, 7>& l,
+                        const std::array<double, 7>& u)
+      : lower(l), upper(u), middle{0.5 * (l[0] + u[0]), 0.5 * (l[1] + u[1]),
+                                   0.5 * (l[2] + u[2]), 0.5 * (l[3] + u[3]),
+                                   0.5 * (l[4] + u[4]), 0.5 * (l[5] + u[5]),
+                                   0.5 * (l[6] + u[6])} {}
+  constexpr JointLimits(const std::array<double, 7>& l,
+                        const std::array<double, 7>& u,
+                        const std::array<double, 7>& m)
+      : lower(l), upper(u), middle(m) {}
+};
+
+constexpr JointLimits kPandaJointLimits = {
+    {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973},
+    {2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973},
+    {0.0, 0.0, 0.0, -1.5708, 0.0, 1.8675, 0.0}};
+
+constexpr JointLimits kFr3JointLimits = {
+    {-2.7437, -1.7837, -2.9007, -3.0421, -2.8065, 0.5445, -3.0159},
+    {2.7437, 1.7837, 2.9007, -0.1518, 2.8065, 4.5169, 3.0159},
+    {0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307, 0.0}};
+
+/**
  * @brief Rarely-touched solver parameters, shared by every entry point so the
  * signatures stay uniform. Each solver uses the subset that applies to it:
  *
@@ -45,6 +86,9 @@ enum class Output : uint8_t {
  *   q7_sing        q4, q5, q6 (q7 and swivel parameterise q7 directly)
  *   n_points,
  *   n_fine_search  swivel only
+ *   limit_preset,
+ *   custom_limits,
+ *   check_joint_limits  every solver
  *
  * The defaults are the values the solvers used before this struct existed,
  * with one deliberate change: franka_J_ik_swivel() previously defaulted
@@ -57,6 +101,10 @@ struct SolverTuning {
   double q7_sing = 0.0;     // fallback q7 at a type-2 singularity
   unsigned int n_points = 500;     // swivel coarse sweep points
   unsigned int n_fine_search = 3;  // swivel refinement steps
+
+  LimitPreset limit_preset = LimitPreset::Panda;
+  const JointLimits* custom_limits = nullptr;
+  bool check_joint_limits = true;
 };
 
 // ============================================================================
@@ -248,44 +296,3 @@ std::array<double, 7> J_to_q(const std::array<std::array<double, 6>, 7>& J,
  * @return          swivel angle theta in radians ([-pi, pi]).
  */
 double franka_swivel(const std::array<double, 7>& q);
-
-// ============================================================================
-// Configuration
-// ============================================================================
-
-/**
- * @brief Configures per-thread joint limits for subsequent IK solves.
- */
-void nanogeofik_set_joint_limits(const std::array<double, 7>& lower,
-                                 const std::array<double, 7>& upper);
-
-/**
- * @brief Returns the current thread-local joint limits.
- */
-void nanogeofik_get_joint_limits(std::array<double, 7>& lower,
-                                 std::array<double, 7>& upper);
-
-/**
- * @brief Returns the factory default Franka joint limits.
- */
-void nanogeofik_get_default_joint_limits(std::array<double, 7>& lower,
-                                         std::array<double, 7>& upper);
-
-/**
- * @brief Resets the current thread's joint limits back to factory defaults.
- */
-void nanogeofik_reset_joint_limits();
-
-/**
- * @brief Enables or disables joint limit checking and NaN invalidation on the
- * calling thread. When enabled (default), angles exceeding joint limits are
- * replaced with NAN. When disabled, solvers return the raw mathematical joint
- * angles without NaN substitution.
- */
-void nanogeofik_set_check_joint_limits(const bool enable);
-
-/**
- * @brief Returns whether joint limit checking is currently enabled on the
- * calling thread.
- */
-bool nanogeofik_get_check_joint_limits();

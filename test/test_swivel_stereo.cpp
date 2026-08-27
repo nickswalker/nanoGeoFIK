@@ -131,8 +131,8 @@ int main() {
   {
     std::mt19937_64 rng(20260826);
     std::uniform_real_distribution<double> U(0.0, 1.0);
-    std::array<double, 7> lower, upper;
-    nanogeofik_get_default_joint_limits(lower, upper);
+    const auto& lower = kPandaJointLimits.lower;
+    const auto& upper = kPandaJointLimits.upper;
     std::array<std::array<double, 7>, 8> sols;
 
     long attempted = 0, failed = 0;

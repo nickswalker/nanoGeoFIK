@@ -338,7 +338,7 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
     defined(__ELF__)
 #define NANOGEOFIK_TARGET_CLONES \
-  __attribute__((target_clones("avx2,fma", "default")))
+  __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
 #else
 #define NANOGEOFIK_TARGET_CLONES
 #endif
@@ -350,62 +350,21 @@ static NANOGEOFIK_NOINLINE double nanogeofik_swivel_atan2(const double y,
   return nanogeofik_atan::atan2(y, x);
 }
 
-// One thread_local object rather than three arrays.
-// Every distinct thread_local symbol costs its own TLS resolution, which under
-// the general-dynamic model a shared library gets by default is a
-// __tls_get_addr call; check_limits runs twice per assembled arm and touched
-// all three. Merging them makes that one resolution per call instead of three.
-struct JointLimits {
-  array<double, 7> lower;
-  array<double, 7> upper;
-  // Per-joint centre, used by check_limits to pick the 2*pi representative.
-  array<double, 7> middle;
-};
-
-// The object is `thread_local` so each thread carries its own limit
-// configuration; a thread must call nanogeofik_set_joint_limits itself to
-// change its limits. This lets concurrent threads solve safely without locking.
-constexpr JointLimits kDefaultJointLimits = {
-    {-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175, -2.8973},
-    {2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.7525, 2.8973},
-    {0.0, 0.0, 0.0, -1.5708, 0.0, 1.8675, 0.0}};
-
-thread_local JointLimits g_joint_limits = kDefaultJointLimits;
-static thread_local bool g_check_joint_limits = true;
-
-// Resolve the thread's limits once; callers that need several of them should
-// hold on to the reference rather than touching the thread_local repeatedly.
-static inline const JointLimits& joint_limits() { return g_joint_limits; }
-
-void nanogeofik_set_joint_limits(const array<double, 7>& lower,
-                                 const array<double, 7>& upper) {
-  JointLimits& limits = g_joint_limits;
-  for (int i = 0; i < 7; i++) {
-    limits.lower[i] = lower[i];
-    limits.upper[i] = upper[i];
-    limits.middle[i] = 0.5 * (lower[i] + upper[i]);
+static inline const JointLimits& resolve_limits(const SolverTuning& tuning) {
+  if (tuning.custom_limits != nullptr) {
+    return *tuning.custom_limits;
   }
+  switch (tuning.limit_preset) {
+    case LimitPreset::Panda:
+      return kPandaJointLimits;
+    case LimitPreset::FR3:
+      return kFr3JointLimits;
+    case LimitPreset::Custom:
+    case LimitPreset::None:
+      return kPandaJointLimits;
+  }
+  return kPandaJointLimits;
 }
-
-void nanogeofik_get_joint_limits(array<double, 7>& lower,
-                                 array<double, 7>& upper) {
-  lower = g_joint_limits.lower;
-  upper = g_joint_limits.upper;
-}
-
-void nanogeofik_get_default_joint_limits(array<double, 7>& lower,
-                                         array<double, 7>& upper) {
-  lower = kDefaultJointLimits.lower;
-  upper = kDefaultJointLimits.upper;
-}
-
-void nanogeofik_reset_joint_limits() { g_joint_limits = kDefaultJointLimits; }
-
-void nanogeofik_set_check_joint_limits(const bool enable) {
-  g_check_joint_limits = enable;
-}
-
-bool nanogeofik_get_check_joint_limits() { return g_check_joint_limits; }
 
 static array<double, 3> Cross(const array<double, 3>& u,
                               const array<double, 3>& v) {
@@ -567,17 +526,46 @@ static inline void signed_angles(const double* sines, const double* cosines,
         nanogeofik_atan::atan2_finish(polynomial[i], octant[i], sines[i]);
 }
 
-static void check_limits(array<double, 7>& q, int n) {
-  const JointLimits& limits = joint_limits();
-  for (int i = 0; i < n; i++) {
+template <int N, LimitPreset Preset>
+static inline void check_limits_impl(array<double, 7>& q,
+                                     const JointLimits* custom_limits,
+                                     bool check_bounds) {
+  if constexpr (Preset == LimitPreset::None) {
+    return;
+  }
+
+  const JointLimits& limits = [&]() -> const JointLimits& {
+    if constexpr (Preset == LimitPreset::Panda)
+      return kPandaJointLimits;
+    else if constexpr (Preset == LimitPreset::FR3)
+      return kFr3JointLimits;
+    else if (custom_limits)
+      return *custom_limits;
+    else
+      return kPandaJointLimits;
+  }();
+
+#pragma unroll
+  for (int i = 0; i < N; i++) {
     // Joint angles reconstructed by q_from_axes come from atan2 and are
-    // already in [-pi, pi].  Relative to any normal joint-limit midpoint they
-    // therefore need at most one turn of wrapping.  Avoid evaluating sin,
-    // cos, and atan2 again for every angle in every geometric branch.  Keep
+    // already in [-pi, pi]. Relative to any normal joint-limit midpoint they
+    // therefore need at most one turn of wrapping. Avoid evaluating sin,
+    // cos, and atan2 again for every angle in every geometric branch. Keep
     // the general identity as a cold fallback for unusually large values
     // supplied directly as the redundancy parameter (or unusual custom
     // limits), preserving the original behavior for arbitrary inputs.
-    double centered = q[i] - limits.middle[i];
+    double centered;
+    if constexpr (Preset == LimitPreset::Panda || Preset == LimitPreset::FR3) {
+      // For Panda & FR3, joints 0, 1, 2, 4, 6 are symmetric (middle == 0.0)
+      if (i != 3 && i != 5) {
+        centered = q[i];
+      } else {
+        centered = q[i] - limits.middle[i];
+      }
+    } else {
+      centered = q[i] - limits.middle[i];
+    }
+
     if (centered > PI) {
       centered = centered <= 3.0 * PI
                      ? centered - TWO_PI
@@ -587,8 +575,18 @@ static void check_limits(array<double, 7>& q, int n) {
                      ? centered + TWO_PI
                      : nanogeofik_atan::atan2(sin(centered), cos(centered));
     }
-    q[i] = limits.middle[i] + centered;
-    if (g_check_joint_limits) {
+
+    if constexpr (Preset == LimitPreset::Panda || Preset == LimitPreset::FR3) {
+      if (i != 3 && i != 5) {
+        q[i] = centered;
+      } else {
+        q[i] = limits.middle[i] + centered;
+      }
+    } else {
+      q[i] = limits.middle[i] + centered;
+    }
+
+    if (check_bounds) {
       if (q[i] < limits.lower[i])
         q[i] =
             q[i] >= limits.lower[i] - JOINT_LIMIT_TOL ? limits.lower[i] : NAN;
@@ -597,6 +595,51 @@ static void check_limits(array<double, 7>& q, int n) {
             q[i] <= limits.upper[i] + JOINT_LIMIT_TOL ? limits.upper[i] : NAN;
     }
   }
+}
+
+template <int N>
+static inline void check_limits(array<double, 7>& q,
+                                const SolverTuning& tuning) {
+  if (tuning.limit_preset == LimitPreset::None) {
+    return;
+  }
+
+  const bool check_bounds = tuning.check_joint_limits;
+  if (tuning.custom_limits != nullptr) {
+    check_limits_impl<N, LimitPreset::Custom>(q, tuning.custom_limits,
+                                              check_bounds);
+    return;
+  }
+
+  switch (tuning.limit_preset) {
+    case LimitPreset::Panda:
+      check_limits_impl<N, LimitPreset::Panda>(q, nullptr, check_bounds);
+      break;
+    case LimitPreset::FR3:
+      check_limits_impl<N, LimitPreset::FR3>(q, nullptr, check_bounds);
+      break;
+    case LimitPreset::Custom:
+      check_limits_impl<N, LimitPreset::Custom>(q, nullptr, check_bounds);
+      break;
+    case LimitPreset::None:
+      break;
+  }
+}
+
+static inline void check_limits(array<double, 7>& q, int n,
+                                const SolverTuning& tuning) {
+  if (n == 7) {
+    check_limits<7>(q, tuning);
+  } else if (n == 3) {
+    check_limits<3>(q, tuning);
+  } else {
+    check_limits<7>(q, tuning);
+  }
+}
+
+static inline void check_limits(array<double, 7>& q, int n) {
+  SolverTuning tuning;
+  check_limits(q, n, tuning);
 }
 
 // Recover the joint angles directly from the solved screw-axis directions.
@@ -1094,11 +1137,11 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
     sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
-    check_limits(qsols[2 * i], 7);
+    check_limits(qsols[2 * i], 7, tuning);
     qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
                         qsols[2 * i][3], qsols[2 * i][4], qsols[2 * i][5],
                         qsols[2 * i][6]};
-    check_limits(qsols[2 * i + 1], 3);
+    check_limits(qsols[2 * i + 1], 3, tuning);
   }
   for (int i = 2 * n_sols; i < 8; i++)
     fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -1252,12 +1295,12 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
-      check_limits(qsols[2 * ind], 7);
+      check_limits(qsols[2 * ind], 7, tuning);
       qsols[2 * ind + 1] = {sol2[0],           sol2[1],
                             sol2[2],           qsols[2 * ind][3],
                             qsols[2 * ind][4], qsols[2 * ind][5],
                             qsols[2 * ind][6]};
-      check_limits(qsols[2 * ind + 1], 3);
+      check_limits(qsols[2 * ind + 1], 3, tuning);
       ind++;
     }
   }
@@ -1271,7 +1314,8 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
                                           const array<double, 9>& ROE,
                                           const int sgn,
                                           array<array<double, 7>, 8>& qsols,
-                                          const double q1_sing) {
+                                          const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
   // Parallel case of the IK with q6 as free variable. Only called by
   // franka_ik_q6(), not by the user. INPUT: r_ES_O, ROE, sgn  = sign(cos(q6)),
   // qsols, q1_sing. OUTPUT: number of solutions found. NOTATION: ri = r_iS_O, i
@@ -1358,12 +1402,12 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                         sol1[4], sol1[5], q7};
-      check_limits(qsols[2 * ind], 7);
+      check_limits(qsols[2 * ind], 7, tuning);
       qsols[2 * ind + 1] = {sol2[0],           sol2[1],
                             sol2[2],           qsols[2 * ind][3],
                             qsols[2 * ind][4], qsols[2 * ind][5],
                             qsols[2 * ind][6]};
-      check_limits(qsols[2 * ind + 1], 3);
+      check_limits(qsols[2 * ind + 1], 3, tuning);
       ind++;
     }
   }
@@ -1398,7 +1442,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, SolverTuning{q1_sing});
+    return franka_ik_q7(r, ROE, q7_sing, qsols, tuning);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Wrist nearly parallel to k_E: the closed form below divides by sin(q6),
@@ -1409,8 +1453,8 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   // It can fail to assemble for individual poses, though; those fall
   // through to the closed form so coverage never regresses.
   if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
-    const unsigned int n_parallel = franka_ik_q6_parallel(
-        r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols, q1_sing);
+    const unsigned int n_parallel =
+        franka_ik_q6_parallel(r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols, tuning);
     if (n_parallel > 0) return n_parallel;
   }
 
@@ -1544,7 +1588,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                  sol1[4], sol1[5], q7s[i]};
-    check_limits(qsols[2 * assembled_sols], 7);
+    check_limits(qsols[2 * assembled_sols], 7, tuning);
     qsols[2 * assembled_sols + 1] = {sol2[0],
                                      sol2[1],
                                      sol2[2],
@@ -1552,7 +1596,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                                      qsols[2 * assembled_sols][4],
                                      qsols[2 * assembled_sols][5],
                                      qsols[2 * assembled_sols][6]};
-    check_limits(qsols[2 * assembled_sols + 1], 3);
+    check_limits(qsols[2 * assembled_sols + 1], 3, tuning);
     assembled_sols++;
   }
   for (int i = 2 * assembled_sols; i < 8; ++i) {
@@ -2113,7 +2157,8 @@ static int q5_quartic_roots(const double c4, const double c3, const double c2,
 static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
                                   const array<double, 3>& j_E_O,
                                   const array<double, 3>& r_O7S_O,
-                                  const double sin_q5, Q5Root* roots) {
+                                  const double sin_q5, Q5Root* roots,
+                                  const SolverTuning& tuning) {
   const Q5ScanCtx ctx = {Dot(r_O7S_O, i_E_O), Dot(r_O7S_O, j_E_O),
                          Dot(r_O7S_O, r_O7S_O), sin_q5};
   // h is |r_O7S x k_E|, which the type-2 gate in the callers has already put
@@ -2156,7 +2201,7 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
   double ws[8];
   const int n_w = q5_quartic_roots(c4, c3, c2, c1, c0, ws);
 
-  const JointLimits& limits = joint_limits();
+  const JointLimits& limits = resolve_limits(tuning);
   // delta = pi/4 - q7 descends from pi/4 - lower to pi/4 - upper; work on
   // the ascending interval between those bounds.
   const double d_lo = PI / 4.0 - limits.upper[6];
@@ -2331,7 +2376,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                             r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, SolverTuning{q1_sing});
+    return franka_ik_q7(r, ROE, q7_sing, qsols, tuning);
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
@@ -2341,7 +2386,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
   double sin_q5, cos_q5;
   nanogeofik_sincos::sincos(q5, sin_q5, cos_q5);
   const unsigned int n_roots =
-      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots);
+      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots, tuning);
   array<double, 3> s2, s3, s4, s5, s6, r4, r6;
   array<array<double, 7>, 8> accepted;
   unsigned int n_accepted = 0;
@@ -2390,7 +2435,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
   }
   for (unsigned int k = 0; k < n_accepted; ++k) {
     qsols[k] = accepted[k];
-    check_limits(qsols[k], 7);
+    check_limits(qsols[k], 7, tuning);
   }
   for (unsigned int k = n_accepted; k < 8; ++k)
     fill(qsols[k].begin(), qsols[k].end(), NAN);
@@ -3438,8 +3483,8 @@ static SwivelSample swivel_fine_search(const SwivelGeometry& g,
 static void run_swivel_sweep(const SwivelGeometry& g,
                              const unsigned int n_points,
                              const unsigned int n_fine_search,
-                             SwivelSweep& sweep) {
-  const JointLimits& limits = joint_limits();
+                             const SolverTuning& tuning, SwivelSweep& sweep) {
+  const JointLimits& limits = resolve_limits(tuning);
   const double q7_low = limits.lower[6];
   const double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
   const SwivelStepTable sweep_table = make_step_table(q7_step);
@@ -3513,7 +3558,8 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
                                  const array<double, 3>& r_O7S_O,
                                  const unsigned int branch,
                                  array<array<double, 7>, 8>& qsols,
-                                 unsigned int ind, const double q1_sing) {
+                                 unsigned int ind, const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
   // returns the two solution related to one single branch of the IK with q7 as
   // free variable. The results are stored in qsols[s*ind] and qsols[2*ind+1]
   array<double, 3> s6;
@@ -3575,11 +3621,11 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
   sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
   sol2 = q_from_flipped_shoulder(sol1);
   qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
-  check_limits(qsols[2 * ind], 7);
+  check_limits(qsols[2 * ind], 7, tuning);
   qsols[2 * ind + 1] = {sol2[0],           sol2[1],           sol2[2],
                         qsols[2 * ind][3], qsols[2 * ind][4], qsols[2 * ind][5],
                         qsols[2 * ind][6]};
-  check_limits(qsols[2 * ind + 1], 3);
+  check_limits(qsols[2 * ind + 1], 3, tuning);
 }
 
 static double interpolate_swivel_q7(
@@ -3701,7 +3747,7 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   const SwivelGeometry geometry = build_swivel_geometry(
       sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
   SwivelSweep sweep;
-  run_swivel_sweep(geometry, n_points, n_fine_search, sweep);
+  run_swivel_sweep(geometry, n_points, n_fine_search, tuning, sweep);
 
   const SwivelMinima& minima = sweep.minima;
   if (minima.count == 0) {
@@ -3715,7 +3761,7 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
     const double q7_opt = interpolate_swivel_q7(m[0], m[1], n_points,
                                                 sweep.signed_errors, sweep.q7s);
     franka_ik_q7_one_sol(q7_opt, sweep_i_E_O, sweep_j_E_O, k_E_O, i_6_O,
-                         r_O7S_O, m[1], qsols, i, q1_sing);
+                         r_O7S_O, m[1], qsols, i, tuning);
   }
   for (int i = 2 * minima.count; i < 8; ++i) {
     fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -3857,11 +3903,11 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
       sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
       sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * i] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
-      check_limits(qsols[2 * i], 7);
+      check_limits(qsols[2 * i], 7, tuning);
       qsols[2 * i + 1] = {sol2[0],         sol2[1],         sol2[2],
                           qsols[2 * i][3], qsols[2 * i][4], qsols[2 * i][5],
                           qsols[2 * i][6]};
-      check_limits(qsols[2 * i + 1], 3);
+      check_limits(qsols[2 * i + 1], 3, tuning);
     }
   }
   for (int i = 2 * n_sols; i < 8; ++i) {
@@ -4020,12 +4066,12 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
         sol2 = q_from_flipped_shoulder(sol1);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
-        check_limits(qsols[2 * ind], 7);
+        check_limits(qsols[2 * ind], 7, tuning);
         qsols[2 * ind + 1] = {sol2[0],           sol2[1],
                               sol2[2],           qsols[2 * ind][3],
                               qsols[2 * ind][4], qsols[2 * ind][5],
                               qsols[2 * ind][6]};
-        check_limits(qsols[2 * ind + 1], 3);
+        check_limits(qsols[2 * ind + 1], 3, tuning);
       }
       ind++;
     }
@@ -4043,7 +4089,8 @@ static unsigned int franka_J_ik_q6_parallel(
     const array<double, 9>& ROE, const int sgn,
     array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, const bool joint_angles,
-    const Frame Jacobian_ee, const double q1_sing) {
+    const Frame Jacobian_ee, const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
   // Parallel case of the Jacobian IK with q6 as free variable. Only called by
   // franka_J_ik_q6(), not by the user. INPUT: r, r_ES_O, ROE, sgn  =
   // sign(cos(q6)), Jsols, qsols, joint_angles, Jacobian_ee, q1_sing. OUTPUT:
@@ -4140,12 +4187,12 @@ static unsigned int franka_J_ik_q6_parallel(
         sol2 = q_from_flipped_shoulder(sol1);
         qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
                           sol1[4], sol1[5], q7};
-        check_limits(qsols[2 * ind], 7);
+        check_limits(qsols[2 * ind], 7, tuning);
         qsols[2 * ind + 1] = {sol2[0],           sol2[1],
                               sol2[2],           qsols[2 * ind][3],
                               qsols[2 * ind][4], qsols[2 * ind][5],
                               qsols[2 * ind][6]};
-        check_limits(qsols[2 * ind + 1], 3);
+        check_limits(qsols[2 * ind + 1], 3, tuning);
       }
       ind++;
     }
@@ -4191,7 +4238,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
     return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
-                          SolverTuning{q1_sing});
+                          tuning);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Parallel branch first in the near-parallel sliver (see franka_ik_q6):
@@ -4200,7 +4247,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
     const unsigned int n_parallel =
         franka_J_ik_q6_parallel(r, r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, Jsols,
-                                qsols, joint_angles, Jacobian_ee, q1_sing);
+                                qsols, joint_angles, Jacobian_ee, tuning);
     if (n_parallel > 0) return n_parallel;
   }
   // NON-PARALLEL CASE:
@@ -4323,7 +4370,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
       sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                    sol1[4], sol1[5], q7s[i]};
-      check_limits(qsols[2 * assembled_sols], 7);
+      check_limits(qsols[2 * assembled_sols], 7, tuning);
       qsols[2 * assembled_sols + 1] = {sol2[0],
                                        sol2[1],
                                        sol2[2],
@@ -4331,7 +4378,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                                        qsols[2 * assembled_sols][4],
                                        qsols[2 * assembled_sols][5],
                                        qsols[2 * assembled_sols][6]};
-      check_limits(qsols[2 * assembled_sols + 1], 3);
+      check_limits(qsols[2 * assembled_sols + 1], 3, tuning);
     }
     assembled_sols++;
   }
@@ -4378,7 +4425,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
   double sin_q5, cos_q5;
   nanogeofik_sincos::sincos(q5, sin_q5, cos_q5);
   const unsigned int n_roots =
-      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots);
+      find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots, tuning);
   array<double, 3> s2, s3, s4, s5, s6, r4, r6;
   unsigned int assembled_sols = 0;
   // Each root fills two of the eight solution rows; see franka_ik_q5().
@@ -4398,7 +4445,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
       const double q7 = PI / 4.0 - roots[i].delta;
       qsols[assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
                                sol1[4], sol1[5], q7};
-      check_limits(qsols[assembled_sols], 7);
+      check_limits(qsols[assembled_sols], 7, tuning);
       qsols[assembled_sols + 1] = {sol2[0],
                                    sol2[1],
                                    sol2[2],
@@ -4406,7 +4453,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                                    qsols[assembled_sols][4],
                                    qsols[assembled_sols][5],
                                    qsols[assembled_sols][6]};
-      check_limits(qsols[assembled_sols + 1], 3);
+      check_limits(qsols[assembled_sols + 1], 3, tuning);
     }
     assembled_sols += 2;
   }
@@ -4422,7 +4469,8 @@ static void franka_J_ik_q7_one_sol(
     const array<double, 3>& r, array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, unsigned int ind,
     const bool joint_angles, const Frame Jacobian_ee, const unsigned int branch,
-    const double q1_sing) {
+    const SolverTuning& tuning) {
+  const double q1_sing = tuning.q1_sing;
   // returns the two solution related to one single branch of the IK with q7 as
   // free variable. The results are stored in Jsols[2*ind] and Jsols[2*ind+1]
   array<double, 3> s6;
@@ -4432,10 +4480,10 @@ static void franka_J_ik_q7_one_sol(
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    for (unsigned int solution : {2 * ind, 2 * ind + 1}) {
-      fill(qsols[solution].begin(), qsols[solution].end(), NAN);
-      for (auto& row : Jsols[solution]) fill(row.begin(), row.end(), NAN);
-    }
+    fill(qsols[2 * ind].begin(), qsols[2 * ind].end(), NAN);
+    fill(qsols[2 * ind + 1].begin(), qsols[2 * ind + 1].end(), NAN);
+    for (auto& row : Jsols[2 * ind]) fill(row.begin(), row.end(), NAN);
+    for (auto& row : Jsols[2 * ind + 1]) fill(row.begin(), row.end(), NAN);
     return;
   }
   const double cos_actmp = tmp;
@@ -4451,10 +4499,10 @@ static void franka_J_ik_q7_one_sol(
   const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
   tmp = -rz * ca2 / (ry * sa2);
   if (!clamp_trig_roundoff(tmp)) {
-    for (unsigned int solution : {2 * ind, 2 * ind + 1}) {
-      fill(qsols[solution].begin(), qsols[solution].end(), NAN);
-      for (auto& row : Jsols[solution]) fill(row.begin(), row.end(), NAN);
-    }
+    fill(qsols[2 * ind].begin(), qsols[2 * ind].end(), NAN);
+    fill(qsols[2 * ind + 1].begin(), qsols[2 * ind + 1].end(), NAN);
+    for (auto& row : Jsols[2 * ind]) fill(row.begin(), row.end(), NAN);
+    for (auto& row : Jsols[2 * ind + 1]) fill(row.begin(), row.end(), NAN);
     return;
   }
   const double sin_gamma = tmp;
@@ -4490,12 +4538,12 @@ static void franka_J_ik_q7_one_sol(
     sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
     sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
-    check_limits(qsols[2 * ind], 7);
+    check_limits(qsols[2 * ind], 7, tuning);
     qsols[2 * ind + 1] = {sol2[0],           sol2[1],
                           sol2[2],           qsols[2 * ind][3],
                           qsols[2 * ind][4], qsols[2 * ind][5],
                           qsols[2 * ind][6]};
-    check_limits(qsols[2 * ind + 1], 3);
+    check_limits(qsols[2 * ind + 1], 3, tuning);
   }
 }
 
@@ -4561,7 +4609,7 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   const SwivelGeometry geometry = build_swivel_geometry(
       sweep_i_E_O, sweep_j_E_O, n1_O, u_O7S_O, r_O7S_O, theta);
   SwivelSweep sweep;
-  run_swivel_sweep(geometry, n_points, n_fine_search, sweep);
+  run_swivel_sweep(geometry, n_points, n_fine_search, tuning, sweep);
 
   const SwivelMinima& minima = sweep.minima;
   if (minima.count == 0) {
@@ -4579,7 +4627,7 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                                 sweep.signed_errors, sweep.q7s);
     franka_J_ik_q7_one_sol(q7_opt, sweep_i_E_O, sweep_j_E_O, k_E_O, i_6_O,
                            r_O7S_O, r, Jsols, qsols, i, joint_angles,
-                           Jacobian_ee, m[1], q1_sing);
+                           Jacobian_ee, m[1], tuning);
   }
   for (int i = 2 * minima.count; i < 8; ++i) {
     for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
