@@ -928,10 +928,15 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
     post_rotate_z(R, -PI / 4);
   }
 
+  // The moments are taken about the origin of frame ee.  Past link 7 that is
+  // pos; for Link1 .. Link7 it is the origin snapshotted as that frame was
+  // reached (origins.col(k) is frame k + 1's), not the link-7 origin pos
+  // holds by then.
+  const Eigen::Vector3d ee_origin = een <= 7 ? origins.col(een - 1) : pos;
   array<array<double, 6>, 7> Jarr;
   for (unsigned int i = 0; i < cols; i++) {
     const Eigen::Vector3d s = axes.col(i);
-    const Eigen::Vector3d m = origins.col(i).cross(s) + (-pos).cross(s);
+    const Eigen::Vector3d m = origins.col(i).cross(s) + (-ee_origin).cross(s);
     Jarr[i] = {s[0], s[1], s[2], m[0], m[1], m[2]};
   }
   for (int i = cols; i < 7; i++) Jarr[i] = {0, 0, 0, 0, 0, 0};
