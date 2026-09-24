@@ -3998,7 +3998,10 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       lp2 = 0;
     else {
       nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
-      for (int i = 0; i < 8; ++i) fill(qsols[i].begin(), qsols[i].end(), NAN);
+      for (int i = 0; i < 8; ++i) {
+        fill(qsols[i].begin(), qsols[i].end(), NAN);
+        for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
+      }
       return 0;
     }
   }
@@ -4027,6 +4030,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
+        for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
       }
       return 0;
     }
