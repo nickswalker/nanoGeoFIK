@@ -398,6 +398,38 @@ static double Norm(const array<double, 3>& u) {
   return sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
 }
 
+// The q5 and q6 solvers rely on identities that assume ROE is orthonormal.
+// So such an input is re-orthonormalized,
+// by Gram-Schmidt from the approach axis k (which fixes the wrist centre).
+constexpr double ROTATION_DEFECT_TOL = 1e-12;
+
+static const array<double, 9>& orthonormalized_rotation(
+    const array<double, 9>& ROE, array<double, 9>& repaired) {
+  const array<double, 3> i = {ROE[0], ROE[3], ROE[6]};
+  const array<double, 3> j = {ROE[1], ROE[4], ROE[7]};
+  const array<double, 3> k = {ROE[2], ROE[5], ROE[8]};
+  // Largest entry of ROE^T ROE - I.
+  const double defect = std::max(
+      {fabs(Dot(i, i) - 1.0), fabs(Dot(j, j) - 1.0), fabs(Dot(k, k) - 1.0),
+       fabs(Dot(i, j)), fabs(Dot(i, k)), fabs(Dot(j, k))});
+  // Written so that a NaN input is passed through untouched.
+  if (!(defect > ROTATION_DEFECT_TOL)) return ROE;
+  const double inverse_k = 1.0 / Norm(k);
+  const array<double, 3> k_unit = {k[0] * inverse_k, k[1] * inverse_k,
+                                   k[2] * inverse_k};
+  const double i_along_k = Dot(i, k_unit);
+  array<double, 3> i_unit = {i[0] - i_along_k * k_unit[0],
+                             i[1] - i_along_k * k_unit[1],
+                             i[2] - i_along_k * k_unit[2]};
+  const double inverse_i = 1.0 / Norm(i_unit);
+  i_unit = {i_unit[0] * inverse_i, i_unit[1] * inverse_i,
+            i_unit[2] * inverse_i};
+  const array<double, 3> j_unit = Cross(k_unit, i_unit);
+  repaired = {i_unit[0], j_unit[0], k_unit[0], i_unit[1], j_unit[1],
+              k_unit[1], i_unit[2], j_unit[2], k_unit[2]};
+  return repaired;
+}
+
 static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
                        const array<double, 3>& s4, const array<double, 3>& s5,
                        const array<double, 3>& s6, const array<double, 3>& s7,
@@ -1388,7 +1420,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q6(const array<double, 3>& r,
-                          const array<double, 9>& ROE, const double q6,
+                          const array<double, 9>& ROE_in, const double q6,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
@@ -1406,12 +1438,17 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   // ri = r_iS_O, i = 1,2,3,4,5,6,7
   // si = s_i_O
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
-  array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
-                            r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
-                            r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
+  array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
+                            r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
+                            r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, tuning);
+    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
+  // The rotation is repaired only past the type-2 hand-over, so that the
+  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
+  // See orthonormalized_rotation().
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Wrist nearly parallel to k_E: the closed form below divides by sin(q6),
@@ -2326,7 +2363,7 @@ static bool assemble_q5_arm(const Q5Root& root, const array<double, 3>& i_E_O,
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q5(const array<double, 3>& r,
-                          const array<double, 9>& ROE, const double q5,
+                          const array<double, 9>& ROE_in, const double q5,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
@@ -2334,18 +2371,24 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // See "FUNCTIONS FOR Q5 LOCKING" above for the geometry. INPUT/OUTPUT
   // conventions as franka_ik_q6().
-  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
+  const array<double, 3> k_in = {ROE_in[2], ROE_in[5], ROE_in[8]};
   const array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   // Type-2 singularity: when axis 7 passes through S, the self-motion spins
   // the arm about S7 without changing q4, q5 or q6, so q5 stops being a
   // usable free variable. Hand the problem to the q7 solver with the
   // user's emergency value, like franka_ik_q6().
-  array<double, 3> tmp_v = {r_ES_O[1] * k_E_O[2] - r_ES_O[2] * k_E_O[1],
-                            r_ES_O[2] * k_E_O[0] - r_ES_O[0] * k_E_O[2],
-                            r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
+  array<double, 3> tmp_v = {r_ES_O[1] * k_in[2] - r_ES_O[2] * k_in[1],
+                            r_ES_O[2] * k_in[0] - r_ES_O[0] * k_in[2],
+                            r_ES_O[0] * k_in[1] - r_ES_O[1] * k_in[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, tuning);
+    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
+  // The rotation is repaired only past the type-2 hand-over, so that the
+  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
+  // See orthonormalized_rotation().
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
+  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],
@@ -4189,7 +4232,7 @@ static unsigned int franka_J_ik_q6_parallel(
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q6(const array<double, 3>& r,
-                            const array<double, 9>& ROE, const double q6,
+                            const array<double, 9>& ROE_in, const double q6,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
@@ -4214,13 +4257,18 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   // ri = r_iS_O,
   // si - s_i_O,
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
-  array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
-                            r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
-                            r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
+  array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
+                            r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
+                            r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
+    return franka_J_ik_q7(r, ROE_in, q7_sing, Jsols, qsols, output, Jacobian_ee,
                           tuning);
+  // The rotation is repaired only past the type-2 hand-over, so that the
+  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
+  // See orthonormalized_rotation().
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
   // Parallel branch first in the near-parallel sliver (see franka_ik_q6):
@@ -4374,7 +4422,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q5(const array<double, 3>& r,
-                            const array<double, 9>& ROE, const double q5,
+                            const array<double, 9>& ROE_in, const double q5,
                             array<array<array<double, 6>, 7>, 8>& Jsols,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
@@ -4388,16 +4436,22 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
   for (auto& J : Jsols)
     for (auto& row : J) fill(row.begin(), row.end(), NAN);
   for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
-  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
+  const array<double, 3> k_in = {ROE_in[2], ROE_in[5], ROE_in[8]};
   const array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   // Type-2 singularity: delegate to the q7 solver (see franka_ik_q5()).
-  array<double, 3> tmp_v = {r_ES_O[1] * k_E_O[2] - r_ES_O[2] * k_E_O[1],
-                            r_ES_O[2] * k_E_O[0] - r_ES_O[0] * k_E_O[2],
-                            r_ES_O[0] * k_E_O[1] - r_ES_O[1] * k_E_O[0]};
+  array<double, 3> tmp_v = {r_ES_O[1] * k_in[2] - r_ES_O[2] * k_in[1],
+                            r_ES_O[2] * k_in[0] - r_ES_O[0] * k_in[2],
+                            r_ES_O[0] * k_in[1] - r_ES_O[1] * k_in[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
-                          tuning);
+    return franka_J_ik_q7(r, ROE_in, q7_sing, Jsols, qsols, output,
+                          Jacobian_ee, tuning);
+  // The rotation is repaired only past the type-2 hand-over, so that the
+  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
+  // See orthonormalized_rotation().
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
+  const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> r_O7S_O = {r_ES_O[0] - dE * k_E_O[0],

@@ -64,6 +64,8 @@ All IK functions return the number of solutions found as an `unsigned int` (from
 
 If a branch solution does not exist / cannot be kinematically assembled, `NAN` (`std::numeric_limits<double>::quiet_NaN()`) is assigned to all 7 entries of that row. If a solution is geometrically valid but has individual joint angles outside the joint limits, `NAN` is assigned to those specific out-of-limit joint angles.
 
+`ROE` should be orthonormal. The q5 and q6 solvers (and `franka_J_ik_q5` / `franka_J_ik_q6`) are especially sensitive, so they re-orthonormalize internally when needed. 
+
 ---
 
 <a id="franka_ik_q4"></a>
