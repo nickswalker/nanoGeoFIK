@@ -820,40 +820,6 @@ static void rotate_by_axis_angle(const array<double, 3>& s, const double theta,
   rotate_by_sin_cos(s, sin(theta), cos(theta), v, res);
 }
 
-static Eigen::Matrix4d T_rpy(const double r, const double p, const double y,
-                             const double px, const double py,
-                             const double pz) {
-  Eigen::Matrix4d T;
-  T << cos(p) * cos(y), cos(y) * sin(p) * sin(r) - cos(r) * sin(y),
-      sin(r) * sin(y) + cos(r) * cos(y) * sin(p), px, cos(p) * sin(y),
-      cos(r) * cos(y) + sin(p) * sin(r) * sin(y),
-      cos(r) * sin(p) * sin(y) - cos(y) * sin(r), py, -sin(p), cos(p) * sin(r),
-      cos(p) * cos(r), pz, 0, 0, 0, 1;
-  return T;
-}
-
-static Eigen::Matrix4d T_rot_z(const double theta, const double px = 0.0,
-                               const double py = 0.0, const double pz = 0.0) {
-  Eigen::Matrix4d T;
-  T << cos(theta), -sin(theta), 0, px, sin(theta), cos(theta), 0, py, 0, 0, 1,
-      pz, 0, 0, 0, 1;
-  return T;
-}
-
-static void get_frame_transforms(array<Eigen::Matrix4d, 9>& Ti,
-                                 const array<double, 7>& q) {
-  // gets all the transformation matrices of adjascent frames for joint angles q
-  Ti[0] = T_rpy(0, 0, 0, 0, 0, 0.333) * T_rot_z(q[0]);              // T01
-  Ti[1] = T_rpy(-PI / 2, 0, 0, 0, 0, 0) * T_rot_z(q[1]);            // T12
-  Ti[2] = T_rpy(PI / 2, 0, 0, 0, -0.316, 0) * T_rot_z(q[2]);        // T23
-  Ti[3] = T_rpy(PI / 2, 0, 0, 0.0825, 0, 0) * T_rot_z(q[3]);        // T34
-  Ti[4] = T_rpy(-PI / 2, 0, 0, -0.0825, 0.384, 0) * T_rot_z(q[4]);  // T45
-  Ti[5] = T_rpy(PI / 2, 0, 0, 0, 0, 0) * T_rot_z(q[5]);             // T56
-  Ti[6] = T_rpy(PI / 2, 0, 0, 0.088, 0, 0) * T_rot_z(q[6]);         // T67
-  Ti[7] = T_rpy(0, 0, 0, 0, 0, 0.107);                              // T78
-  Ti[8] = T_rot_z(-PI / 4, 0, 0, 0.1034);                           // T8E
-}
-
 static unsigned int ee_number(const Frame ee) {
   switch (ee) {
     case Frame::EndEffector:
@@ -1007,22 +973,27 @@ Eigen::Matrix4d franka_fk(const array<double, 7>& q, const Frame ee) {
     return transform;
   }
 
-  unsigned int een = ee_number(ee);
-  array<Eigen::Matrix4d, 9> Ti;
-  get_frame_transforms(Ti, q);
-  Eigen::Matrix4d TOee = Ti[0];
-  for (unsigned int i = 1; i < een; i++) TOee = TOee * Ti[i];
-  return TOee;
-}
-
-static void franka_fk_all_frames(array<Eigen::Matrix4d, 9>& Ts,
-                                 const array<double, 7>& q) {
-  // Forward kinematics function saving in Ts the transformation matrices of all
-  // frames w.r.t. frame O
-  array<Eigen::Matrix4d, 9> Ti;
-  get_frame_transforms(Ti, q);
-  Ts[0] = Ti[0];
-  for (int i = 1; i < 9; i++) Ts[i] = Ts[i - 1] * Ti[i];
+  const unsigned int een = ee_number(ee);
+  if (een == 9) return franka_fk(q, Frame::EndEffector);
+  // Intermediate links need only the prefix of the chain. Propagate rotation
+  // columns, as in the flange path, without constructing homogeneous factors.
+  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d position(0.0, 0.0, d1);
+  post_rotate_z(rotation, q[0]);
+  for (unsigned int joint = 1; joint < een; ++joint) {
+    switch (joint) {
+      case 2: position -= d3 * rotation.col(1); break;
+      case 3: position += a4 * rotation.col(0); break;
+      case 4: position += -a5 * rotation.col(0) + d5 * rotation.col(1); break;
+      case 6: position += a7 * rotation.col(0); break;
+    }
+    post_rotate_quarter_x_then_z(rotation, q[joint],
+                                 joint == 1 || joint == 4 ? -1 : 1);
+  }
+  Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+  transform.block<3, 3>(0, 0) = rotation;
+  transform.block<3, 1>(0, 3) = position;
+  return transform;
 }
 
 NANOGEOFIK_TARGET_CLONES
@@ -3769,11 +3740,24 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
 
 double franka_swivel(const array<double, 7>& q) {
   // swivel angle for a configuration q using stereographic SEW parameterization
-  array<Eigen::Matrix4d, 9> Ts;
-  franka_fk_all_frames(Ts, q);
-  array<double, 3> r4 = {Ts[3](0, 3), Ts[3](1, 3), Ts[3](2, 3) - d1};
-  array<double, 3> r7 = {Ts[6](0, 3), Ts[6](1, 3), Ts[6](2, 3) - d1};
-  array<double, 3> s4 = {Ts[3](0, 2), Ts[3](1, 2), Ts[3](2, 2)};
+  // Only the elbow origin, wrist origin, and elbow axis enter SEW. Joint 7
+  // rotates about the wrist origin and cannot change the angle.
+  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d position = Eigen::Vector3d::Zero();
+  post_rotate_z(rotation, q[0]);
+  post_rotate_quarter_x_then_z(rotation, q[1], -1);
+  position -= d3 * rotation.col(1);
+  post_rotate_quarter_x_then_z(rotation, q[2], 1);
+  position += a4 * rotation.col(0);
+  const array<double, 3> r4 = {position[0], position[1], position[2]};
+  const array<double, 3> s4 = {-rotation(0, 1), -rotation(1, 1),
+                              -rotation(2, 1)};
+  post_rotate_quarter_x_then_z(rotation, q[3], 1);
+  position += -a5 * rotation.col(0) + d5 * rotation.col(1);
+  post_rotate_quarter_x_then_z(rotation, q[4], -1);
+  position += a7 * (cos(q[5]) * rotation.col(0) +
+                    sin(q[5]) * rotation.col(2));
+  array<double, 3> r7 = {position[0], position[1], position[2]};
   double tmp = Norm(r7);
   if (tmp < SING_TOL) {
     nanogeofik_log() << "ERROR: r7 is near zero";
