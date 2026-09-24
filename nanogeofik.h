@@ -10,8 +10,8 @@
 constexpr double PI = 3.14159265358979323846;
 
 enum class Frame : uint8_t {
-  EndEffector = 0,  // Hand TCP / panda_hand_tcp (formerly '''E''')
-  Flange,  // Link 8 / Flange / panda_link8 (formerly '''F''' / '''8''')
+  EndEffector = 0,  // Hand TCP / panda_hand_tcp (formerly 'E')
+  Flange,  // Link 8 / Flange / panda_link8 (formerly 'F' / '8')
   Link7,   // Link 7 / panda_link7
   Link6,   // Link 6 / panda_link6
   Link5,   // Link 5 / panda_link5
@@ -27,7 +27,6 @@ enum class Frame : uint8_t {
 
 /**
  * @brief What a franka_J_ik_* solver writes to its outputs.
- *
  */
 enum class Output : uint8_t {
   JacobianOnly = 0,       // Fill Jsols; leave qsols filled with NaN.
@@ -107,7 +106,7 @@ struct SolverTuning {
  * @brief IK with q4 as free variable.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
- * (row-first format).
+ * (row-major).
  * @param q4        joint angle of joint 4 (radians).
  * @param qsols     std::array to store 8 solutions.
  * @param tuning    [optional] singularity fallbacks and sweep resolution.
@@ -122,7 +121,7 @@ unsigned int franka_ik_q4(const std::array<double, 3>& r,
  * @brief IK with q5 as free variable.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
- * (row-first format).
+ * (row-major).
  * @param q5        joint angle of joint 5 (radians).
  * @param qsols     std::array to store 8 solutions.
  * @param tuning    [optional] singularity fallbacks and sweep resolution.
@@ -137,7 +136,7 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
  * @brief IK with q6 as free variable.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
- * (row-first format).
+ * (row-major).
  * @param q6        joint angle of joint 6 (radians).
  * @param qsols     std::array to store 8 solutions.
  * @param tuning    [optional] singularity fallbacks and sweep resolution.
@@ -152,7 +151,7 @@ unsigned int franka_ik_q6(const std::array<double, 3>& r,
  * @brief IK with q7 as free variable.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
- * (row-first format).
+ * (row-major).
  * @param q7        joint angle of joint 7 (radians).
  * @param qsols     std::array to store 8 solutions.
  * @param tuning    [optional] singularity fallbacks and sweep resolution.
@@ -167,7 +166,7 @@ unsigned int franka_ik_q7(const std::array<double, 3>& r,
  * @brief IK with swivel angle as free variable using stereographic SEW.
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
- * (row-first format).
+ * (row-major).
  * @param theta     swivel angle in radians (stereographic SEW
  * parameterization).
  * @param qsols     std::array to store 8 solutions.

@@ -10,6 +10,8 @@
  * measured in frame O.
  *          - `ROF`: Rotation matrix representing the orientation of a frame F
  * with respect to frame O.
+ *          - `ri`, `si`: r_iS_O, the origin of joint i relative to the
+ * shoulder S, and s_i_O, the axis of joint i, both in frame O.
  *
  * @author  Pablo Lopez-Custodio, Nick Walker
  * @date    2026-08-25
@@ -30,9 +32,8 @@
 #define NANOGEOFIK_HAVE_AVX2_SWIVEL 1
 #endif
 
-// The upstream header carried a global `using namespace
-// std;`. It was removed from the header (to avoid leaking std into every
-// includer) and moved here, so the implementation below compiles unchanged.
+// The implementation uses std names unqualified; the header does not, so
+// includers are not handed a `using namespace std`.
 using namespace std;
 
 #ifdef NANOGEOFIK_VERBOSE
@@ -114,12 +115,10 @@ static bool clamp_trig_roundoff(double& value) {
 constexpr double JOINT_LIMIT_TOL = 1e-10;
 constexpr double TWO_PI = 2.0 * PI;
 
-// error threshold for swivel angle solver
-// Upstream squared the swivel error and used 0.002 here
-// ("slightly smaller than (3deg)*(3deg)"). The error is no longer squared (see
-// theta_err_from_q7), so this is the same acceptance band expressed as an
-// angle: sqrt(0.002) = 0.0447 rad, slightly under 3 deg. See README.md.
-constexpr double ERR_THRESH = 0.0447;  // slightly smaller than 3deg
+// Acceptance band of the swivel solver's error, as an angle (see
+// swivel_error_from_scaled()): 0.0447 rad, just under 3 deg.  GeoFIK applied
+// 0.002 to the squared error; sqrt(0.002) = 0.0447 is the same band.
+constexpr double ERR_THRESH = 0.0447;
 const double TAN_ERR_THRESH = tan(ERR_THRESH);
 // max number of points in discretisation for swivel angle solver
 constexpr unsigned int MAX_N_POINTS = 1000;
@@ -261,8 +260,8 @@ inline double atan2(const double y, const double x) {
 //
 // The scan does not need correct rounding.  Its abscissae are angles in
 // |delta| < 4 (the range of pi/4 - q7 over joint 7's limits), so a single
-// Cody-Waite step against a two-part pi/2 reduces them exactly: pio2_hi
-// carries 33 significant bits, so k*pio2_hi is exact for the |k| <= 3 this
+// Cody-Waite step against a two-part pi/2 reduces them exactly: kPio2Hi
+// carries 33 significant bits, so k*kPio2Hi is exact for the |k| <= 3 this
 // range produces, and the neglected third part contributes below 1e-20.
 // FDLIBM's minimax kernels then cover |r| <= pi/4.  Measured against glibc
 // over 4e7 abscissae spanning the scan range the worst absolute error is one
@@ -290,7 +289,7 @@ constexpr double kC4 = -2.75573143513906633035e-07;
 constexpr double kC5 = 2.08757232129817482790e-09;
 constexpr double kC6 = -1.13596475577881948265e-11;
 
-// Valid for any |x| where k = rint(x*2/pi) stays small enough that k*pio2_hi
+// Valid for any |x| where k = rint(x*2/pi) stays small enough that k*kPio2Hi
 // is exact, which covers every angle the solvers feed it by a wide margin.
 static inline void sincos(const double x, double& sin_out, double& cos_out) {
   const double kf = std::rint(x * kTwoOverPi);
@@ -510,9 +509,6 @@ static inline array<double, 3> shoulder_axis_from_s3(
 static double signed_angle(const array<double, 3>& v1,
                            const array<double, 3>& v2,
                            const array<double, 3>& s) {
-  // return atan2(s[2]*(v1[0]*v2[1] - v1[1]*v2[0]) - s[1]*(v1[0]*v2[2] -
-  // v1[2]*v2[0]) + s[0]*(v1[1]*v2[2] - v1[2]*v2[1]), v1[0]*v2[0] + v1[1]*v2[1]
-  // + v1[2]*v2[2]);
   return nanogeofik_atan::atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
 }
 
@@ -1039,16 +1035,6 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
-  // IK with q7 as free variable
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O
-  //        q7, joint angle of joint 7
-  //        qsols, array to store 8 solutions
-  //        q1_sing, emergency value of q1 in case of singularity at shoulder
-  //        joints.
-  // OUTPUT: number of solutions found.
-  // ri = r_iS_O, i = 1,2,3,4,5,6,7
-  // si = s_i_O
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
@@ -1061,7 +1047,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
   }
@@ -1095,11 +1081,9 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
-    // Upstream advanced alpha2 to the second elbow
-    // assembly at the *end* of the loop body, where the `continue` below skips
-    // past it -- so a first branch that bailed left the second iteration
-    // re-solving the identical branch instead of the elbow flip. Selecting from
-    // the index makes the two iterations independent.
+    // The elbow assembly is selected from the index, not advanced at the end
+    // of the body, where the `continue` below would skip it and leave the
+    // second iteration re-solving the first branch instead of the elbow flip.
     const double branch_sin_actmp = i == 0 ? sin_actmp : -sin_actmp;
     sa2 = sin_beta2 * cos_actmp + cos_beta2 * branch_sin_actmp;
     ca2 = cos_beta2 * cos_actmp - sin_beta2 * branch_sin_actmp;
@@ -1114,7 +1098,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
                    i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
                    i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
     tmp = 2 * sa2 * cos_gamma;
-    // s5[n_sols+1] = s5s[n_sols] + (2*sa2*cos(tmp)*i_C_O);
+    // The other cone solution: s5 with its i_C component negated.
     s5s[n_sols + 1] = {s5s[n_sols][0] + tmp * i_C_O[0],
                        s5s[n_sols][1] + tmp * i_C_O[1],
                        s5s[n_sols][2] + tmp * i_C_O[2]};
@@ -1161,17 +1145,6 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
-  // IK with q4 as free variable
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        q4, joint angle of joint 4
-  //        qsols, array to store 8 solutions
-  //        q1_sing, emergency value of q1 in case of singularity at shoulder
-  //        joints (type-1 singularity). q7_sing, emergency value of q7 in case
-  //        of singularity of S7 intersecting S (type-2 singularity).
-  // OUTPUT: number of solutions found.
-  // ri = r_iS_O, i = 1,2,3,4,5,6,7
-  // si = s_i_O
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
@@ -1195,7 +1168,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
     if (lp2 * lp2 < SING_TOL * SING_TOL)
       lp2 = 0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) fill(qsols[i].begin(), qsols[i].end(), NAN);
       return 0;
     }
@@ -1220,24 +1193,13 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
       return 0;
     }
   }
-  /*
-  if ((tmp - 1) * (tmp - 1) < SING_TOL*SING_TOL)
-      tmp = 1.0;
-  if (tmp > 1.0) {
-      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
-      for (int i = 0; i < 8; ++i) {
-          fill(qsols[i].begin(), qsols[i].end(), NAN);
-      }
-      return 0;
-  }
-  */
   const double psi = acos(tmp);
   const double sin_psi = sqrt(std::max(0.0, 1.0 - tmp * tmp));
   const double cos_phi = -r_O7S_E[0] / sqrt_Lp2;
@@ -1322,11 +1284,8 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
                                           array<array<double, 7>, 8>& qsols,
                                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
-  // Parallel case of the IK with q6 as free variable. Only called by
-  // franka_ik_q6(), not by the user. INPUT: r_ES_O, ROE, sgn  = sign(cos(q6)),
-  // qsols, q1_sing. OUTPUT: number of solutions found. NOTATION: ri = r_iS_O, i
-  // = 1,2,3,4,5,6,7 si = s_i_O Q is a frame that is parallel to frame E and has
-  // origin at Q
+  // The wrist-parallel case of franka_ik_q6() (sin(q6) ~ 0), with
+  // sgn = sign(cos(q6)).  Q is a frame parallel to E with its origin at Q.
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
   array<double, 3> r_QS_O = {r_ES_O[0] + (-dE + sgn * d5) * s7[0],
                              r_ES_O[1] + (-dE + sgn * d5) * s7[1],
@@ -1338,7 +1297,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
   if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
   if (tmp < 0) {
-    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
     }
@@ -1430,18 +1389,6 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                           const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
-  // IK with q6 as free variable
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        q6, joint angle of joint 6
-  //        qsols, array to store 8 solutions
-  //        q1_sing, emergency value of q1 in case of singularity at shoulder
-  //        joints (type-1 singularity). q7_sing, emergency value of q7 in case
-  //        of singularity of S7 intersecting S (type-2 singularity).
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O, i = 1,2,3,4,5,6,7
-  // si = s_i_O
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
                             r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
@@ -1484,12 +1431,11 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   double Cz = -(ROE[2] * r_PS_O[0] + ROE[5] * r_PS_O[1] + ROE[8] * r_PS_O[2]);
   double c = sqrt(a5 * a5 + (lC + d5) * (lC + d5));
   double tmp = (-b1 * b1 + lP * lP + c * c) / (2 * lP * c);
-  // cout << "tmp at triangle: " << tmp;
   if (tmp > 1.0) {
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+      nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -1535,7 +1481,6 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   for (unsigned int i = 0; i < n_gamma_sols; i++) {
     d = lP * cos_gamma2s[i];
     tmp = (d + Cz * cg1) / cone_denominator;
-    // cout << "tmp at cone: " << tmp;
     if (tmp > 1) {
       if ((tmp - 1) * (tmp - 1) < TRIG_DOMAIN_TOL * TRIG_DOMAIN_TOL)
         tmp = 1;
@@ -1550,8 +1495,6 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     u1 = asin(tmp);
     const double sin_u1 = tmp;
     const double cos_u1 = sqrt(std::max(0.0, 1.0 - sin_u1 * sin_u1));
-    // cout << "u1 = " << u1 << endl;
-    // cout << "u2 = " << u2 << endl;
     q7s[n_sols] = 5 * PI / 4 - u1 + u2;
     tmp_v = {-sg1 * (cos_u1 * cos_u2 + sin_u1 * sin_u2),
              -sg1 * (sin_u1 * cos_u2 - cos_u1 * sin_u2), cg1};
@@ -1616,7 +1559,9 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   return 2 * assembled_sols;
 }
 
-// FUNCTIONS FOR Q5 LOCKING
+// ============================================================================
+// q5 locking
+// ============================================================================
 //
 // The paper (Sec. 2) leaves the solver with q5 as free variable to future
 // work because "it is geometrically the most complex", and judges that
@@ -2459,16 +2404,17 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
   return n_accepted;
 }
 
-// FUNCTIONS FOR SWIVEL ANGLE
+// ============================================================================
+// Swivel angle
+// ============================================================================
 
-// The q7 sweep is rewritten around the observation
-// that every quantity it needs from a sample is a scalar, and that each of
-// those scalars is an affine function of (cos(delta), sin(delta)) with
-// delta = pi/4 - q7.  The upstream construction evaluated the full 3-D build
-// per sample -- i_6 and s_6, r_6, a normalized frame-C triad, two cone
-// branches assembled as vectors, then cross and dot products per branch --
-// which cost nine divisions, four square roots and a dozen vector temporaries
-// for two numbers.
+// The q7 sweep rests on the observation that every quantity it needs from a
+// sample is a scalar, and that each of those scalars is an affine function of
+// (cos(delta), sin(delta)) with delta = pi/4 - q7.  Evaluating the full 3-D
+// build per sample instead -- i_6 and s_6, r_6, a normalized frame-C triad,
+// two cone branches assembled as vectors, then cross and dot products per
+// branch -- costs nine divisions, four square roots and a dozen vector
+// temporaries for two numbers.
 //
 // The reduction uses:
 //
@@ -2857,8 +2803,6 @@ static inline void fill_lane_angles(const SwivelStepTable& table,
   }
 }
 
-// Evaluates one batch of samples through the two stages.  The SIMD variants
-// land here in a later change; for now this is the scalar path only.
 #ifdef NANOGEOFIK_HAVE_AVX2_SWIVEL
 // AVX2 versions of the two batch stages.  Each lane executes exactly the same
 // operation sequence as the scalar path -- explicit _mm256_* intrinsics, no FMA
@@ -3362,6 +3306,9 @@ swivel_sample_assemble_avx512(const SwivelGeometry& g, const double* cos_delta,
 }
 #endif  // __AVX512F__
 #endif
+
+// Evaluates one batch of samples through the two stages, with the AVX-512 or
+// AVX2 kernels above when the CPU has them.
 static inline void swivel_sample_batch(const SwivelGeometry& g,
                                        const double* __restrict cos_delta,
                                        const double* __restrict sin_delta,
@@ -3447,6 +3394,10 @@ static SwivelMinima find_swivel_minima(
   }
   return result;
 }
+
+// Refines a sample that fell in a near-singular band by scanning the cell
+// around it and keeping, per cone branch, the sub-sample with the smallest
+// error.
 static SwivelSample swivel_fine_search(const SwivelGeometry& g,
                                        const double q7m, const double c_mid,
                                        const double s_mid, const double q7step,
@@ -3565,9 +3516,8 @@ static void run_swivel_sweep(const SwivelGeometry& g,
   sweep.minima = find_swivel_minima(sweep.signed_errors, n_points);
 }
 
-// Refine a sample that fell in a near-singular band by scanning the cell
-// around it and keeping, per elbow branch, the sub-sample with the smallest
-// error.
+// The elbow-up arm at q7 on one cone branch, as rows 2*ind and 2*ind + 1;
+// NaN rows if the chain does not assemble.
 static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
                                  const array<double, 3>& j_E_O,
                                  const array<double, 3>& k_E_O,
@@ -3577,8 +3527,6 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
                                  array<array<double, 7>, 8>& qsols,
                                  unsigned int ind, const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
-  // returns the two solution related to one single branch of the IK with q7 as
-  // free variable. The results are stored in qsols[s*ind] and qsols[2*ind+1]
   array<double, 3> s6;
   wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
   array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
@@ -3652,9 +3600,9 @@ static double interpolate_swivel_q7(
     const array<array<double, 2>, MAX_N_POINTS>& q7s) {
   double q7_opt = q7s[minimum][branch];
 
-  // A sign change brackets the requested swivel angle directly. Unlike the
-  // old four-point V interpolation, this also works next to a sweep boundary
-  // and when the samples two cells away did not pass the coarse error gate.
+  // A sign change brackets the requested swivel angle directly, which also
+  // works next to a sweep boundary and when the samples two cells away did not
+  // pass the coarse error gate.
   if (n_points > 1) {
     unsigned int left;
     unsigned int right;
@@ -3686,7 +3634,7 @@ static double interpolate_swivel_q7(
     }
   }
 
-  // If the signed coordinate is discontinuous here, retain GeoFIK's original
+  // If the signed coordinate is discontinuous here, fall back to GeoFIK's
   // minimum-of-|error| refinement, generalized to the actual (possibly moved)
   // near-singularity sample positions rather than an assumed uniform grid.
   if (minimum > 1 && minimum < n_points - 2 &&
@@ -3726,18 +3674,6 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;
-  // IK with swivel angle as free variable (numerical)
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        theta, swivel angle (see paper for geometric defninition)
-  //        qsols, array to store 8 solutions
-  //        q1_sing, emergency value of q1 in case of singularity at shoulder
-  //        joints (type-1 singularity). n_points, number of points to
-  //        discretize the range of q7.
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O,
-  // si - s_i_O
   if (n_points < 2 || n_points > MAX_N_POINTS) {
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
@@ -3820,8 +3756,9 @@ double franka_swivel(const array<double, 7>& q) {
   return signed_angle(n1_O, n2_O, u_O7S_O);
 }
 
-// FUNCTIONS FOR JACOBIAN MATRIX
-// ==========================================================================
+// ============================================================================
+// Jacobian solvers
+// ============================================================================
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q7(const array<double, 3>& r,
@@ -3832,20 +3769,6 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
   const double q1_sing = tuning.q1_sing;
-  // IK to calculate Jacobian and joint angles with q7 as free variable.
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        q7, value of joint angle of joint 7
-  //        Jsols, array to store 8 Jacobian solutions
-  //        qsols, array to store 8 joint-angle solutions
-  //        joint_angles, if false only Jacobians are returned
-  //        Jacobian_ee, end-effector frame of the Jacobian, not the IK. Only
-  //        'E', 'F', '8' and '6' are supported. q1_sing, emergency value of q1
-  //        in case of singularity at shoulder joints (type-1 singularity).
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O,
-  // si - s_i_O,
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
   const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
@@ -3858,7 +3781,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -3883,8 +3806,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
-    // Same `continue`-skips-the-advance shape as in
-    // franka_ik_q7. See README.md.
+    // The elbow assembly is selected from the index; see franka_ik_q7().
     const double branch_sin_actmp = i == 0 ? sin_actmp : -sin_actmp;
     sa2 = sin_beta2 * cos_actmp + cos_beta2 * branch_sin_actmp;
     ca2 = cos_beta2 * cos_actmp - sin_beta2 * branch_sin_actmp;
@@ -3899,7 +3821,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                    i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
                    i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
     tmp = 2 * sa2 * cos_gamma;
-    // s5[n_sols+1] = s5s[n_sols] + (2*sa2*cos(tmp)*i_C_O);
+    // The other cone solution: s5 with its i_C component negated.
     s5s[n_sols + 1] = {s5s[n_sols][0] + tmp * i_C_O[0],
                        s5s[n_sols][1] + tmp * i_C_O[1],
                        s5s[n_sols][2] + tmp * i_C_O[2]};
@@ -3907,8 +3829,6 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
         1.0 / (l * fabs(sa2));
     n_sols += 2;
   }
-  // Jsols.resize(2 * n_sols);
-  // vector<array<double, 7>> sols;
   array<double, 6> sol1;
   array<double, 3> sol2;
   array<double, 3> s4, r4, s3, s2, s5;
@@ -3958,22 +3878,6 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   const bool joint_angles = (output == Output::JointsAndJacobian);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
-  // IK to calculate Jacobian and joint angles with q4 as free variable.
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        q4, value of joint angle of joint 4
-  //        Jsols, array to store 8 Jacobian solutions
-  //        qsols, array to store 8 joint-angle solutions
-  //        joint_angles, if false only Jacobians are returned
-  //        Jacobian_ee, end-effector frame of the Jacobian, not the IK. Only
-  //        'E', 'F', '8' and '6' are supported. q1_sing, emergency value of q1
-  //        in case of singularity at shoulder joints (type-1 singularity).
-  //        q7_sing, emergency value of q7 in case S7 intersects S (type-2
-  //        singularity)
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O,
-  // si - s_i_O,
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
@@ -3997,7 +3901,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
     if (lp2 * lp2 < SING_TOL * SING_TOL)
       lp2 = 0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4027,7 +3931,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assembly kinematic chain\n";
+      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4125,12 +4029,9 @@ static unsigned int franka_J_ik_q6_parallel(
     array<array<double, 7>, 8>& qsols, const bool joint_angles,
     const Frame Jacobian_ee, const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
-  // Parallel case of the Jacobian IK with q6 as free variable. Only called by
-  // franka_J_ik_q6(), not by the user. INPUT: r, r_ES_O, ROE, sgn  =
-  // sign(cos(q6)), Jsols, qsols, joint_angles, Jacobian_ee, q1_sing. OUTPUT:
-  // number of solutions found. NOTATION: ri = r_iS_O, i = 1,2,3,4,5,6,7 si =
-  // s_i_O Q is a frame that is parallel to frame E and has origin at Q (Q is
-  // called E' in the paper)
+  // The wrist-parallel case of franka_J_ik_q6() (sin(q6) ~ 0), with
+  // sgn = sign(cos(q6)).  Q is a frame parallel to E with its origin at Q
+  // (E' in the paper).
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
   array<double, 3> r_QS_O = {r_ES_O[0] + (-dE + sgn * d5) * s7[0],
                              r_ES_O[1] + (-dE + sgn * d5) * s7[1],
@@ -4142,7 +4043,7 @@ static unsigned int franka_J_ik_q6_parallel(
   double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
   if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
   if (tmp < 0) {
-    nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4201,7 +4102,6 @@ static unsigned int franka_J_ik_q6_parallel(
                r_O4Q_Q[2] - r_SQ_Q[2]};
       rotate_by_sin_cos(s4_Q, sin_beta1, cos_beta1, tmp_v, s3_Q);
       tmp = Norm(s3_Q);
-      // s3_Q = {s3_Q[0]/tmp,s3_Q[1]/tmp,s3_Q[2]/tmp};
       partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
           s4_Q[1], s5_Q[1], s6_Q[1], s3_Q[2] / tmp, s4_Q[2], s5_Q[2], s6_Q[2];
       partial_J_O = ROQ * partial_J_Q;
@@ -4249,22 +4149,6 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   const bool joint_angles = (output == Output::JointsAndJacobian);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
-  // IK to calculate Jacobian and joint angles with q6 as free variable.
-  // INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        q6, value of joint angle of joint 6
-  //        Jsols, array to store 8 Jacobian solutions
-  //        qsols, array to store 8 joint-angle solutions
-  //        joint_angles, if false only Jacobians are returned
-  //        Jacobian_ee, end-effector frame of the Jacobian, not the IK. Only
-  //        'E', 'F', '8' and '6' are supported. q1_sing, emergency value of q1
-  //        in case of singularity at shoulder joints (type-1 singularity).
-  //        q7_sing, emergency value of q7 in case S7 intersects S (type-2
-  //        singularity)
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O,
-  // si - s_i_O,
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
                             r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
@@ -4308,7 +4192,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "ERROR: unable to assembly kinematic chain";
+      nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4505,8 +4389,12 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
   return assembled_sols;
 }
 
-// FUNCTIONS FOR SWIVEL ANGLE (JACOBIAN)
+// ============================================================================
+// Swivel angle (Jacobian)
+// ============================================================================
 
+// franka_ik_q7_one_sol() with the arm's Jacobians as well, in Jsols[2*ind]
+// and Jsols[2*ind + 1].
 static void franka_J_ik_q7_one_sol(
     const double q7, const array<double, 3>& i_E_O,
     const array<double, 3>& j_E_O, const array<double, 3>& k_E_O,
@@ -4516,8 +4404,6 @@ static void franka_J_ik_q7_one_sol(
     const bool joint_angles, const Frame Jacobian_ee, const unsigned int branch,
     const SolverTuning& tuning) {
   const double q1_sing = tuning.q1_sing;
-  // returns the two solution related to one single branch of the IK with q7 as
-  // free variable. The results are stored in Jsols[2*ind] and Jsols[2*ind+1]
   array<double, 3> s6;
   wrist_axes_from_q7(i_E_O, j_E_O, q7, i_6_O, s6);
   array<double, 3> r6 = {r_O7S_O[0] - a7 * i_6_O[0], r_O7S_O[1] - a7 * i_6_O[1],
@@ -4603,21 +4489,6 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;
-  // IK to calculate Jacobian and joint angles with swivel angle as free
-  // variable (numerical). INPUT: r = r_EO_O, position of frame E in frame O
-  //        ROE, orientation of frame E in frame O (row-first format)
-  //        theta, swivel angle (see paper for geometric definition)
-  //        Jsols, array to store 8 Jacobian solutions
-  //        qsols, array to store 8 joint-angle solutions
-  //        joint_angles, if false only Jacobians are returned
-  //        Jacobian_ee, end-effector frame of the Jacobian, not the IK. Only
-  //        'E', 'F', '8' and '6' are supported. q1_sing, emergency value of q1
-  //        in case of singularity at shoulder joints (type-1 singularity).
-  //        n_points, number of points to discretize the range of q7
-  // OUTPUT: number of solutions found.
-  // NOTATION:
-  // ri = r_iS_O,
-  // si - s_i_O,
   if (n_points < 2 || n_points > MAX_N_POINTS) {
     for (unsigned int i = 0; i < qsols.size(); ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
