@@ -6,6 +6,7 @@
 #include <Eigen/Dense>
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 constexpr double PI = 3.14159265358979323846;
@@ -195,6 +196,13 @@ void franka_ik_q7_sweep(const std::array<double, 3>& r,
 
 /**
  * @brief IK with swivel angle as free variable using stereographic SEW.
+ *
+ * Sweeps joint 7's range (tuning.n_points samples, refined near the elbow
+ * triangle's and the joint-5 cone's edges), over both elbow assemblies, and
+ * refines every root against the exact swivel: each returned arm holds theta
+ * to 1e-10 rad.  Returns up to 4 arms, each followed by its shoulder flip;
+ * when a pose has more, those with a row inside the joint limits come first.
+ * To solve one pose at many swivel angles, see franka_plan_swivel().
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
  * (row-major).
@@ -209,6 +217,47 @@ unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                               const double theta,
                               std::array<std::array<double, 7>, 8>& qsols,
                               const SolverTuning& tuning = {});
+
+/**
+ * @brief A pose's swivel sweep, computed once to solve the pose at many
+ *        swivel angles.
+ *
+ * Most of a franka_ik_swivel() call is a sweep that does not depend on theta.
+ * franka_plan_swivel() runs it once; franka_ik_swivel(plan, theta, ...) then
+ * returns the same rows, bit for bit, as franka_ik_swivel(r, ROE, theta,
+ * ..., tuning), at a fraction of the cost.  Plans are immutable: copies share
+ * one, and threads may solve from it concurrently.  A default-constructed
+ * plan, or one for an invalid or unreachable pose, yields no rows.
+ */
+class SwivelPlan {
+ public:
+  struct Impl;  // opaque; construct plans with franka_plan_swivel()
+  SwivelPlan() = default;
+  explicit SwivelPlan(std::shared_ptr<const Impl> impl)
+      : impl_(std::move(impl)) {}
+  const Impl* impl() const { return impl_.get(); }
+
+ private:
+  std::shared_ptr<const Impl> impl_;
+};
+
+/**
+ * @brief Sweeps a pose for franka_ik_swivel(plan, ...).
+ * @param r         position of frame E with respect to frame O.
+ * @param ROE       rotation matrix of frame E (row-major).
+ * @param tuning    [optional] as for franka_ik_swivel(); kept by the plan,
+ *                  custom limits included (copied), and used by every solve
+ *                  from it.
+ */
+SwivelPlan franka_plan_swivel(const std::array<double, 3>& r,
+                              const std::array<double, 9>& ROE,
+                              const SolverTuning& tuning = {});
+
+/**
+ * @brief franka_ik_swivel() for a planned pose.
+ */
+unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
+                              std::array<std::array<double, 7>, 8>& qsols);
 
 // ============================================================================
 // Joint + Jacobian Inverse Kinematics Solvers
@@ -275,6 +324,15 @@ unsigned int franka_J_ik_swivel(
     std::array<std::array<double, 7>, 8>& qsols, const Output output,
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
+
+/**
+ * @brief franka_J_ik_swivel() for a planned pose.
+ */
+unsigned int franka_J_ik_swivel(
+    const SwivelPlan& plan, const double theta,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector);
 
 // ============================================================================
 // Kinematics and Jacobian Utilities

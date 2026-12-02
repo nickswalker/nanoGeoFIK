@@ -50,6 +50,7 @@ enum class Frame : uint8_t {
 | [`franka_ik_q7_batch`](#franka_ik_q7_batch) | Joint angles | $q_7$ per pose | `franka_ik_q7` for many poses, SIMD across solves |
 | [`franka_ik_q7_sweep`](#franka_ik_q7_sweep) | Joint angles | Many $q_7$ | `franka_ik_q7` for one pose at many $q_7$ (self-motion sweep) |
 | [`franka_ik_swivel`](#franka_ik_swivel) | Joint angles | Swivel angle $\theta$ | Numerical IK with SIMD sweep over $q_7$ |
+| [`franka_plan_swivel`](#franka_plan_swivel) | `SwivelPlan` | — | One pose's $q_7$ sweep, to solve it at many swivel angles |
 | [`franka_J_ik_q4`](#franka_j_ik_q4) | Joint angles + Jacobians | $q_4$ joint angle | Analytical IK + Jacobians locking joint 4 |
 | [`franka_J_ik_q5`](#franka_j_ik_q5) | Joint angles + Jacobians | $q_5$ joint angle | Closed-form IK + Jacobians locking joint 5 |
 | [`franka_J_ik_q6`](#franka_j_ik_q6) | Joint angles + Jacobians | $q_6$ joint angle | Analytical IK + Jacobians locking joint 6 |
@@ -200,12 +201,43 @@ unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                           std::array<std::array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning = {});
 ```
-Solves the IK with the swivel angle $\theta$ as the free redundancy parameter. While no closed-form solution exists for arbitrary swivel angles, nanoGeoFIK accelerates the search by projecting the signed swivel error directly onto the shoulder-wrist axis with scalar vector arithmetic. The $q_7$ search space is evaluated in 8-lane SIMD batches (with runtime dispatch for AVX2 and AVX-512), and detected zero-crossings are isolated via $O(1)$ local polynomial interpolation.
+Solves the IK with the swivel angle $\theta$ as the free redundancy parameter. No closed-form solution exists for arbitrary swivel angles, so the solver sweeps joint 7's range: `n_points` samples evaluated in 8-lane SIMD batches (with runtime dispatch for AVX2 and AVX-512), each giving the swivel of both elbow assemblies (elbow-up, and elbow-down where it exists) on both joint-5 cone branches. Samples close to the edge of the elbow triangle or of the joint-5 cone are refined `n_fine_search` steps either side. Every change of sign of the swivel error between neighbouring samples, every near-tangent approach, and the last stretch to each triangle and cone edge (where the swivel moves as the square root of the distance to the edge) is then refined by regula falsi against the exact swivel of the assembled arm, to $10^{-13}$ rad.
+
+* Every returned arm reproduces $\theta$ to within $10^{-10}$ rad (an arm that cannot get that close, because its swivel jumps across $\theta$ at a singular configuration, is dropped), and the pose to round-off.
+* Up to 4 arms are returned, each with its shoulder flip in the next row. A pose can have more than 4 arms at one swivel; arms with at least one row inside the joint limits are kept first, then elbow-up before elbow-down, then by $q_7$. The kept arms are returned elbow-up first, then in order of $q_7$.
+* Near a straight elbow ($q_4 \approx -0.46$, shoulder, elbow and wrist in line) the swivel is ill-defined and may jump by $\pi$ across the solution; such configurations are not always found.
+* Across random Panda configurations the source configuration is among the returned rows in over 99% of trials; for elbow-down ones ($q_4 > -0.42$), which more often have more than 4 arms, about 98.5%.
+* To solve one pose at many swivel angles, see [`franka_plan_swivel`](#franka_plan_swivel).
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `theta` swivel angle in radians, parameterized via stereographic SEW (Elias & Wen, 2024[^2]).
 * `qsols` array to store up to 8 solutions.
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
+
+---
+
+<a id="franka_plan_swivel"></a>
+#### `franka_plan_swivel`
+
+```cpp
+SwivelPlan franka_plan_swivel(const std::array<double, 3>& r,
+                              const std::array<double, 9>& ROE,
+                              const SolverTuning& tuning = {});
+
+unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
+                              std::array<std::array<double, 7>, 8>& qsols);
+
+unsigned int franka_J_ik_swivel(
+    const SwivelPlan& plan, const double theta,
+    std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
+    std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector);
+```
+Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a quarter of a direct call (2.4 µs against 9.7 µs on a Ryzen AI 9 HX 370 laptop; planning costs about one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
+
+* The rows are identical, bit for bit, to `franka_ik_swivel(r, ROE, theta, qsols, tuning)` (and likewise for the Jacobian variant).
+* The plan keeps `tuning` (limits, `q1_sing`, sweep resolution) for every solve from it.
+* A `SwivelPlan` is an immutable, reference-counted handle: copies share one sweep, and threads may solve from one plan concurrently. A default-constructed plan, or one for an invalid, unreachable or reflected pose or an invalid tuning, yields 0 solutions with all outputs `NAN`; so do a non-finite $\theta$ or one beyond $10^9$ rad.
 
 ---
 
@@ -325,7 +357,7 @@ unsigned int franka_J_ik_swivel(
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
 ```
-Solves the IK with the swivel angle as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions. Uses the same SIMD-accelerated scalar projection sweep as `franka_ik_swivel`.
+Solves the IK with the swivel angle as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions. Uses the same sweep and root search as `franka_ik_swivel`, and returns the same rows.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `theta` swivel angle in radians, parameterized via stereographic SEW (Elias & Wen, 2024[^2]).
