@@ -318,9 +318,13 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
 #if defined(__GNUC__) || defined(__clang__)
 #define NANOGEOFIK_NOINLINE __attribute__((noinline))
 #define NANOGEOFIK_ALWAYS_INLINE inline __attribute__((always_inline))
+// Rare paths (rejected input, singular hand-overs): kept out of line so they
+// do not crowd the solvers' common path.
+#define NANOGEOFIK_COLD __attribute__((noinline, cold))
 #else
 #define NANOGEOFIK_NOINLINE
 #define NANOGEOFIK_ALWAYS_INLINE inline
+#define NANOGEOFIK_COLD
 #endif
 
 // Runtime CPU dispatch for the public solvers.  The hot kernels are
@@ -439,10 +443,11 @@ constexpr double MAX_REDUNDANCY_PARAMETER = 1e9;
 
 static bool valid_ik_input(const array<double, 3>& r,
                            const array<double, 9>& R, const double parameter) {
-  for (double v : r)
-    if (!std::isfinite(v)) return false;
-  for (double v : R)
-    if (!std::isfinite(v)) return false;
+  // Zero unless some value is infinite or NaN; one test instead of twelve.
+  double probe = 0.0;
+  for (double v : r) probe += v * 0.0;
+  for (double v : R) probe += v * 0.0;
+  if (probe != 0.0) return false;
   if (!(fabs(parameter) <= MAX_REDUNDANCY_PARAMETER)) return false;
   const double det = R[0] * (R[4] * R[8] - R[5] * R[7]) -
                      R[1] * (R[3] * R[8] - R[5] * R[6]) +
@@ -451,15 +456,17 @@ static bool valid_ik_input(const array<double, 3>& r,
 }
 
 template <size_t N>
-static unsigned int reject_input(array<array<double, 7>, N>& qsols) {
+static NANOGEOFIK_COLD unsigned int reject_input(
+    array<array<double, 7>, N>& qsols) {
   NANOGEOFIK_LOG("ERROR: invalid input");
   for (auto& row : qsols) fill(row.begin(), row.end(), NAN);
   return 0;
 }
 
 template <size_t N>
-static unsigned int reject_input(array<array<array<double, 6>, 7>, N>& Jsols,
-                                 array<array<double, 7>, N>& qsols) {
+static NANOGEOFIK_COLD unsigned int reject_input(
+    array<array<array<double, 6>, 7>, N>& Jsols,
+    array<array<double, 7>, N>& qsols) {
   for (auto& J : Jsols)
     for (auto& row : J) fill(row.begin(), row.end(), NAN);
   return reject_input(qsols);
@@ -473,7 +480,7 @@ static bool supported_jacobian_frame(const Frame frame) {
 
 // Any other frame: NaN-fill both outputs and report no solutions.
 template <size_t N>
-static unsigned int reject_jacobian_frame(
+static NANOGEOFIK_COLD unsigned int reject_jacobian_frame(
     array<array<array<double, 6>, 7>, N>& Jsols,
     array<array<double, 7>, N>& qsols) {
   NANOGEOFIK_LOG("ERROR: Jacobian frame must be EndEffector, Flange or Link6");
@@ -862,8 +869,8 @@ static void wrist_axes_from_q7(const array<double, 3>& i_E_O,
                                const array<double, 3>& j_E_O, const double q7,
                                array<double, 3>& i_6_O, array<double, 3>& s6) {
   const double delta = PI / 4.0 - q7;
-  const double c = cos(delta);
-  const double s = sin(delta);
+  double s, c;
+  nanogeofik_sincos::sincos(delta, s, c);
   for (int component = 0; component < 3; ++component) {
     i_6_O[component] = c * i_E_O[component] + s * j_E_O[component];
     s6[component] = c * j_E_O[component] - s * i_E_O[component];
@@ -1197,11 +1204,10 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
 }
 
 // Defined with franka_ik_q6(); the q4 solver also hands over to them.
-static unsigned int type2_locked(const array<double, 3>& r,
-                                 const array<double, 9>& ROE, int locked,
-                                 double value,
-                                 array<array<double, 7>, 8>& qsols,
-                                 const SolverTuning& tuning);
+static NANOGEOFIK_COLD unsigned int type2_locked(
+    const array<double, 3>& r, const array<double, 9>& ROE, int locked,
+    double value, array<array<double, 7>, 8>& qsols,
+    const SolverTuning& tuning);
 
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q4(const array<double, 3>& r,
@@ -1927,11 +1933,10 @@ static NANOGEOFIK_NOINLINE unsigned int type2_locked_rows(
 
 // franka_ik_q4/q5/q6 at a type-2 singularity: type2_locked_rows() with the
 // caller's limits applied.
-static unsigned int type2_locked(const array<double, 3>& r,
-                                 const array<double, 9>& ROE, const int locked,
-                                 const double value,
-                                 array<array<double, 7>, 8>& qsols,
-                                 const SolverTuning& tuning) {
+static NANOGEOFIK_COLD unsigned int type2_locked(
+    const array<double, 3>& r, const array<double, 9>& ROE, const int locked,
+    const double value, array<array<double, 7>, 8>& qsols,
+    const SolverTuning& tuning) {
   const unsigned int n =
       type2_locked_rows(r, ROE, locked, value, qsols, tuning);
   for (unsigned int k = 0; k < n; ++k) check_limits(qsols[k], 7, tuning);
@@ -1940,7 +1945,7 @@ static unsigned int type2_locked(const array<double, 3>& r,
 
 // The Jacobian solvers at a type-2 singularity; see save_J_sol() for the
 // shoulder-flipped Jacobian.
-static unsigned int type2_locked_J(
+static NANOGEOFIK_COLD unsigned int type2_locked_J(
     const array<double, 3>& r, const array<double, 9>& ROE, const int locked,
     const double value, array<array<array<double, 6>, 7>, 8>& Jsols,
     array<array<double, 7>, 8>& qsols, const bool joint_angles,
@@ -3237,6 +3242,43 @@ static SwivelStepTable make_step_table(const double q7_step) {
   return table;
 }
 
+// The sweep's step tables and the angles it re-anchors to, which depend only
+// on joint 7's range and the sweep's resolution: kept for the last ones a
+// thread used.
+constexpr unsigned int kSwivelMaxAnchors =
+    (MAX_N_POINTS + kSwivelLanes * kSwivelReanchorBlocks - 1) /
+    (kSwivelLanes * kSwivelReanchorBlocks);
+struct SwivelSweepTables {
+  double q7_low = NAN, q7_step = NAN, fine_step = NAN;
+  SwivelStepTable sweep, fine;
+  double half_step_cos, half_step_sin;
+  // cos and sin of pi/4 - q7 at the first sample of every
+  // kSwivelReanchorBlocks-th block.
+  double anchor_cos[kSwivelMaxAnchors], anchor_sin[kSwivelMaxAnchors];
+};
+
+static const SwivelSweepTables& swivel_sweep_tables(const double q7_low,
+                                                    const double q7_step,
+                                                    const double fine_step) {
+  static thread_local SwivelSweepTables t;
+  if (t.q7_low == q7_low && t.q7_step == q7_step && t.fine_step == fine_step)
+    return t;
+  t.sweep = make_step_table(q7_step);
+  t.fine = make_step_table(fine_step);
+  t.half_step_cos = cos(0.5 * q7_step);
+  t.half_step_sin = sin(0.5 * q7_step);
+  for (unsigned int k = 0; k < kSwivelMaxAnchors; ++k) {
+    const unsigned int base = k * kSwivelLanes * kSwivelReanchorBlocks;
+    const double delta = PI / 4.0 - (q7_low + base * q7_step);
+    t.anchor_cos[k] = cos(delta);
+    t.anchor_sin[k] = sin(delta);
+  }
+  t.q7_low = q7_low;
+  t.q7_step = q7_step;
+  t.fine_step = fine_step;
+  return t;
+}
+
 static inline void fill_lane_angles(const SwivelStepTable& table,
                                     const double c, const double s,
                                     double* cos_delta, double* sin_delta) {
@@ -3857,9 +3899,71 @@ struct SwivelRecord {
 // (cos, sin) of their swivel.  `link` is 1 where a sample neighbours the one
 // before it: nothing failed between them and they are at most one coarse
 // sample apart (elbow 1 is not reported outside its window).
-struct SwivelBranchSamples {
-  vector<double> x, phi_cos, phi_sin;
-  vector<unsigned char> link;
+//
+// The arrays share one allocation that only grows, so appending a sample is
+// one capacity check and four stores.
+class SwivelBranchSamples {
+ public:
+  double* x = nullptr;
+  double* phi_cos = nullptr;
+  double* phi_sin = nullptr;
+  unsigned char* link = nullptr;
+
+  SwivelBranchSamples() = default;
+  SwivelBranchSamples(const SwivelBranchSamples& other) { *this = other; }
+  SwivelBranchSamples& operator=(const SwivelBranchSamples& other) {
+    if (this == &other) return *this;
+    n_ = 0;
+    resize(other.n_);
+    std::copy(other.x, other.x + n_, x);
+    std::copy(other.phi_cos, other.phi_cos + n_, phi_cos);
+    std::copy(other.phi_sin, other.phi_sin + n_, phi_sin);
+    std::copy(other.link, other.link + n_, link);
+    return *this;
+  }
+
+  size_t size() const { return n_; }
+  void clear() { n_ = 0; }
+  NANOGEOFIK_ALWAYS_INLINE void push(const double q7, const double c,
+                                     const double s, const unsigned char l) {
+    if (n_ == capacity_) grow(n_ + 1);
+    x[n_] = q7;
+    phi_cos[n_] = c;
+    phi_sin[n_] = s;
+    link[n_] = l;
+    ++n_;
+  }
+  // Entries past the old size are left for the caller to fill.
+  void resize(const size_t n) {
+    if (n > capacity_) grow(n);
+    n_ = n;
+  }
+
+ private:
+  void grow(const size_t needed) {
+    const size_t capacity = std::max<size_t>({needed, 2 * capacity_, 256});
+    // Three double arrays, then the links.
+    std::unique_ptr<double[]> memory(
+        new double[3 * capacity + capacity / 8 + 1]);
+    double* new_x = memory.get();
+    double* new_cos = new_x + capacity;
+    double* new_sin = new_cos + capacity;
+    unsigned char* new_link =
+        reinterpret_cast<unsigned char*>(new_sin + capacity);
+    std::copy(x, x + n_, new_x);
+    std::copy(phi_cos, phi_cos + n_, new_cos);
+    std::copy(phi_sin, phi_sin + n_, new_sin);
+    std::copy(link, link + n_, new_link);
+    memory_ = std::move(memory);
+    x = new_x;
+    phi_cos = new_cos;
+    phi_sin = new_sin;
+    link = new_link;
+    capacity_ = capacity;
+  }
+
+  std::unique_ptr<double[]> memory_;
+  size_t n_ = 0, capacity_ = 0;
 };
 
 // A point added to a branch's samples at an edge of the triangle or of the
@@ -3884,12 +3988,7 @@ struct SwivelSamples {
   SwivelBranchSamples branches[kSwivelBranches];
   vector<SwivelConeEdge> cone_edges;
   void clear() {
-    for (SwivelBranchSamples& b : branches) {
-      b.x.clear();
-      b.phi_cos.clear();
-      b.phi_sin.clear();
-      b.link.clear();
-    }
+    for (SwivelBranchSamples& b : branches) b.clear();
     cone_edges.clear();
   }
 };
@@ -3898,6 +3997,30 @@ struct SwivelSamples {
 class SwivelCollector {
  public:
   explicit SwivelCollector(SwivelSamples& samples) : samples_(samples) {}
+
+  // Coarse samples `first` on, `count` of them, that solved `elbow` and
+  // follow one that did: as reporting each, without the per-sample tests.
+  // batch's lanes from `lane` on hold them.
+  NANOGEOFIK_ALWAYS_INLINE void solved_run(
+      const int elbow, const unsigned int first, const unsigned int count,
+      const double q7_low, const double q7_step, const SwivelBatch& batch,
+      const int lane) {
+    for (int cone = 0; cone < 2; ++cone) {
+      SwivelBranchSamples& b = samples_.branches[2 * elbow + cone];
+      const size_t n = b.size();
+      b.resize(n + count);
+      const double* phi_cos = batch.phi_cos[2 * elbow + cone] + lane;
+      const double* phi_sin = batch.phi_sin[2 * elbow + cone] + lane;
+      for (unsigned int k = 0; k < count; ++k) {
+        b.x[n + k] = q7_low + (first + k) * q7_step;
+        b.phi_cos[n + k] = phi_cos[k];
+        b.phi_sin[n + k] = phi_sin[k];
+        b.link[n + k] = 1;
+      }
+    }
+    const unsigned int last = first + count - 1;
+    elbows_[elbow] = {q7_low + last * q7_step, last, true, false};
+  }
 
   NANOGEOFIK_ALWAYS_INLINE void operator()(const SwivelRecord& r) {
     switch (r.event) {
@@ -3928,18 +4051,15 @@ class SwivelCollector {
     const unsigned char link = e.valid && neighbour;
     // A fine sub-sample can repeat its coarse sample to within rounding;
     // keep one, or the pair would spoil the tangent search's parabola.
-    const vector<double>& xs = samples_.branches[2 * r.elbow].x;
-    if (link && !xs.empty() && r.q7 - xs.back() <= 1e-12 * (1.0 + fabs(r.q7))) {
+    const SwivelBranchSamples& first = samples_.branches[2 * r.elbow];
+    if (link && first.size() > 0 &&
+        r.q7 - first.x[first.size() - 1] <= 1e-12 * (1.0 + fabs(r.q7))) {
       e = {r.q7, r.sample, true, false};
       return;
     }
-    for (int cone = 0; cone < 2; ++cone) {
-      SwivelBranchSamples& b = samples_.branches[2 * r.elbow + cone];
-      b.x.push_back(r.q7);
-      b.phi_cos.push_back(r.phi_cos[cone]);
-      b.phi_sin.push_back(r.phi_sin[cone]);
-      b.link.push_back(link);
-    }
+    for (int cone = 0; cone < 2; ++cone)
+      samples_.branches[2 * r.elbow + cone].push(r.q7, r.phi_cos[cone],
+                                                 r.phi_sin[cone], link);
     e = {r.q7, r.sample, true, false};
   }
 
@@ -4039,16 +4159,18 @@ static void run_swivel_sweep(const SwivelGeometry& g,
   const JointLimits& limits = resolve_limits(tuning);
   const double q7_low = limits.lower[6];
   const double q7_step = (limits.upper[6] - q7_low) / (n_points - 1);
-  const SwivelStepTable sweep_table = make_step_table(q7_step);
   // n_fine_search == 0 disables refinement, so the fine table is never used.
   const double fine_step =
       n_fine_search == 0 ? 0.0 : q7_step / (2 * n_fine_search);
-  const SwivelStepTable fine_table = make_step_table(fine_step);
-  const double half_step_cos = cos(0.5 * q7_step);
-  const double half_step_sin = sin(0.5 * q7_step);
+  const SwivelSweepTables& tables =
+      swivel_sweep_tables(q7_low, q7_step, fine_step);
+  const SwivelStepTable& sweep_table = tables.sweep;
+  const SwivelStepTable& fine_table = tables.fine;
+  const double half_step_cos = tables.half_step_cos;
+  const double half_step_sin = tables.half_step_sin;
   const bool gated = n_fine_search > 0;
-  double c = cos(PI / 4.0 - q7_low);
-  double s = sin(PI / 4.0 - q7_low);
+  double c = tables.anchor_cos[0];
+  double s = tables.anchor_sin[0];
   double cos_delta[kSwivelLanes], sin_delta[kSwivelLanes];
   SwivelBatch batch;
   unsigned int block = 0;
@@ -4057,20 +4179,51 @@ static void run_swivel_sweep(const SwivelGeometry& g,
     // meaningful round-off over the maximum 1000-point sweep.  Counting blocks
     // rather than samples keeps the bound independent of the lane count.
     if (block != 0 && block % kSwivelReanchorBlocks == 0) {
-      const double delta = PI / 4.0 - (q7_low + base * q7_step);
-      c = cos(delta);
-      s = sin(delta);
+      c = tables.anchor_cos[block / kSwivelReanchorBlocks];
+      s = tables.anchor_sin[block / kSwivelReanchorBlocks];
     }
     fill_lane_angles(sweep_table, c, s, cos_delta, sin_delta);
     swivel_sample_batch(g, cos_delta, sin_delta, gated, batch);
     const unsigned int count = n_points - base < kSwivelLanes
                                    ? n_points - base
                                    : unsigned(kSwivelLanes);
-    for (unsigned int lane = 0; lane < count; ++lane) {
+    // Most blocks solve an elbow, or miss its triangle, throughout: report
+    // those in bulk.  Ones that change, refine or miss the cone go lane by
+    // lane.
+    unsigned int per_lane = 0;
+    for (int elbow = 0; elbow < 2; ++elbow) {
+      const unsigned char* flags = batch.flags[elbow];
+      bool solved = true, missed = true;
+      for (unsigned int lane = 0; lane < count; ++lane) {
+        solved &= swivel_gate(flags[lane], gated) == SwivelGate::kSolved;
+        missed &= !(flags[lane] & kSwivelTriangleOk);
+      }
+      if (solved) {
+        sink(swivel_record(base, elbow, q7_low + base * q7_step,
+                           SwivelEvent::kSolved, &batch, 0));
+        if (count > 1)
+          sink.solved_run(elbow, base + 1, count - 1, q7_low, q7_step, batch,
+                          1);
+      } else if (missed) {
+        // Only the last report counts; elbow 1 reports nothing outside its
+        // window.
+        for (int lane = static_cast<int>(count) - 1; lane >= 0; --lane)
+          if (elbow == 0 || flags[lane] != 0) {
+            sink(swivel_record(base + lane, elbow,
+                               q7_low + (base + lane) * q7_step,
+                               SwivelEvent::kNoTriangle));
+            break;
+          }
+      } else {
+        per_lane |= 1u << elbow;
+      }
+    }
+    for (unsigned int lane = 0; per_lane && lane < count; ++lane) {
       const unsigned int i = base + lane;
       const double q7 = q7_low + i * q7_step;
       unsigned int refine = 0;
       for (int elbow = 0; elbow < 2; ++elbow) {
+        if (!(per_lane >> elbow & 1)) continue;
         // Outside its window elbow 1 stays at the sink's initial state.
         if (elbow == 1 && batch.flags[1][lane] == 0) continue;
         switch (swivel_gate(batch.flags[elbow][lane], gated)) {
@@ -4139,6 +4292,87 @@ static bool swivel_tuning_ok(const SolverTuning& tuning) {
          tuning.n_fine_search <= MAX_N_FINE_SEARCH;
 }
 
+// The arm's geometry up to the elbow triangle at q7, shared by all four
+// branches.
+struct SwivelWrist {
+  array<double, 3> s6, r6, i_C_O, j_C_O, k_C_O;
+  double l, ry, rz;
+};
+
+static void swivel_wrist(const SwivelContext& c, const double q7,
+                         SwivelWrist& w) {
+  array<double, 3> i_6_O;
+  wrist_axes_from_q7(c.i_E_O, c.j_E_O, q7, i_6_O, w.s6);
+  w.r6 = {c.r_O7S_O[0] - a7 * i_6_O[0], c.r_O7S_O[1] - a7 * i_6_O[1],
+          c.r_O7S_O[2] - a7 * i_6_O[2]};
+  w.l = Norm(w.r6);
+  w.k_C_O = {-w.r6[0] / w.l, -w.r6[1] / w.l, -w.r6[2] / w.l};
+  w.i_C_O = Cross(w.k_C_O, w.s6);
+  const double norm = Norm(w.i_C_O);
+  w.i_C_O = {w.i_C_O[0] / norm, w.i_C_O[1] / norm, w.i_C_O[2] / norm};
+  w.j_C_O = Cross(w.k_C_O, w.i_C_O);
+  w.ry = Dot(w.s6, w.j_C_O);
+  w.rz = Dot(w.s6, w.k_C_O);
+}
+
+// The elbow triangle and joint-5 cone of one elbow, shared by its two cone
+// branches.  False if either does not close.
+struct SwivelElbow {
+  double sa2, cos_gamma;
+  array<double, 3> s5;  // cone 0
+};
+
+static bool swivel_elbow(const SwivelWrist& w, const int elbow,
+                         SwivelElbow& e) {
+  const double l = w.l;
+  if (elbow == 1 && !(d3 + d5 < l && l < b1 + b2)) return false;
+  double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double cos_actmp = tmp;
+  const double sin_actmp = (elbow == 0 ? 1.0 : -1.0) *
+                           sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
+  const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
+  const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
+  tmp = -w.rz * ca2 / (w.ry * sa2);
+  if (!clamp_trig_roundoff(tmp)) return false;
+  const double sin_gamma = tmp;
+  const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
+  const double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
+  e.sa2 = sa2;
+  e.cos_gamma = cos_gamma;
+  e.s5 = {w.i_C_O[0] * v[0] + w.j_C_O[0] * v[1] + w.k_C_O[0] * v[2],
+          w.i_C_O[1] * v[0] + w.j_C_O[1] * v[1] + w.k_C_O[1] * v[2],
+          w.i_C_O[2] * v[0] + w.j_C_O[2] * v[1] + w.k_C_O[2] * v[2]};
+  return true;
+}
+
+// The swivel of one cone branch of an elbow, as its cosine and sine scaled
+// alike by a positive factor, with the axes the joints follow from.
+static bool swivel_cone(const SwivelContext& c, const SwivelWrist& w,
+                        const SwivelElbow& e, const int cone, double& phi_cos,
+                        double& phi_sin, array<double, 3>& s5,
+                        array<double, 3>& s4, array<double, 3>& r4) {
+  s5 = e.s5;
+  if (cone) {
+    const double tmp = 2 * e.sa2 * e.cos_gamma;
+    s5 = {s5[0] + tmp * w.i_C_O[0], s5[1] + tmp * w.i_C_O[1],
+          s5[2] + tmp * w.i_C_O[2]};
+  }
+  s4 = Cross(s5, w.r6);
+  const double inverse_s4_norm = 1.0 / (w.l * fabs(e.sa2));
+  s4 = {s4[0] * inverse_s4_norm, s4[1] * inverse_s4_norm,
+        s4[2] * inverse_s4_norm};
+  r4 = Cross(s5, s4);
+  r4 = {w.r6[0] - d5 * s5[0] + a5 * r4[0], w.r6[1] - d5 * s5[1] + a5 * r4[1],
+        w.r6[2] - d5 * s5[2] + a5 * r4[2]};
+  // franka_swivel(): the arm plane's normal, oriented along the elbow axis.
+  array<double, 3> n2 = Cross(c.r_O7S_O, r4);
+  if (Dot(n2, s4) < 0) n2 = {-n2[0], -n2[1], -n2[2]};
+  phi_sin = Dot(Cross(c.n1_O, n2), c.u_O7S_O);
+  phi_cos = Dot(c.n1_O, n2);
+  return std::isfinite(phi_sin) && std::isfinite(phi_cos);
+}
+
 // The swivel of the arm on `branch` at q7, measured exactly as
 // franka_swivel() does, as its cosine and sine scaled alike by a positive
 // factor, and, if q is given, the arm's joints, raw (no joint limits).  False
@@ -4146,81 +4380,62 @@ static bool swivel_tuning_ok(const SolverTuning& tuning) {
 static bool swivel_arm_cs(const SwivelContext& c, const double q7,
                           const int branch, double& phi_cos, double& phi_sin,
                           array<double, 7>* q = nullptr) {
-  array<double, 3> i_6_O, s6;
-  wrist_axes_from_q7(c.i_E_O, c.j_E_O, q7, i_6_O, s6);
-  const array<double, 3> r6 = {c.r_O7S_O[0] - a7 * i_6_O[0],
-                               c.r_O7S_O[1] - a7 * i_6_O[1],
-                               c.r_O7S_O[2] - a7 * i_6_O[2]};
-  const double l = Norm(r6);
-  const int elbow = branch >> 1;
-  if (elbow == 1 && !(d3 + d5 < l && l < b1 + b2)) return false;
-  double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
-  if (!clamp_trig_roundoff(tmp)) return false;
-  const double cos_actmp = tmp;
-  const double sin_actmp = (elbow == 0 ? 1.0 : -1.0) *
-                           sqrt(std::max(0.0, 1.0 - cos_actmp * cos_actmp));
-  const array<double, 3> k_C_O = {-r6[0] / l, -r6[1] / l, -r6[2] / l};
-  array<double, 3> i_C_O = Cross(k_C_O, s6);
-  tmp = Norm(i_C_O);
-  i_C_O = {i_C_O[0] / tmp, i_C_O[1] / tmp, i_C_O[2] / tmp};
-  const array<double, 3> j_C_O = Cross(k_C_O, i_C_O);
-  const double ry = Dot(s6, j_C_O);
-  const double rz = Dot(s6, k_C_O);
-  const double sa2 = sin_beta2 * cos_actmp + cos_beta2 * sin_actmp;
-  const double ca2 = cos_beta2 * cos_actmp - sin_beta2 * sin_actmp;
-  tmp = -rz * ca2 / (ry * sa2);
-  if (!clamp_trig_roundoff(tmp)) return false;
-  const double sin_gamma = tmp;
-  const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
-  const double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
-  array<double, 3> s5 = {
-      i_C_O[0] * v[0] + j_C_O[0] * v[1] + k_C_O[0] * v[2],
-      i_C_O[1] * v[0] + j_C_O[1] * v[1] + k_C_O[1] * v[2],
-      i_C_O[2] * v[0] + j_C_O[2] * v[1] + k_C_O[2] * v[2]};
-  if (branch & 1) {
-    tmp = 2 * sa2 * cos_gamma;
-    s5 = {s5[0] + tmp * i_C_O[0], s5[1] + tmp * i_C_O[1],
-          s5[2] + tmp * i_C_O[2]};
-  }
-  array<double, 3> s4 = Cross(s5, r6);
-  const double inverse_s4_norm = 1.0 / (l * fabs(sa2));
-  s4 = {s4[0] * inverse_s4_norm, s4[1] * inverse_s4_norm,
-        s4[2] * inverse_s4_norm};
-  array<double, 3> r4 = Cross(s5, s4);
-  r4 = {r6[0] - d5 * s5[0] + a5 * r4[0], r6[1] - d5 * s5[1] + a5 * r4[1],
-        r6[2] - d5 * s5[2] + a5 * r4[2]};
-  // franka_swivel(): the arm plane's normal, oriented along the elbow axis.
-  array<double, 3> n2 = Cross(c.r_O7S_O, r4);
-  if (Dot(n2, s4) < 0) n2 = {-n2[0], -n2[1], -n2[2]};
-  phi_sin = Dot(Cross(c.n1_O, n2), c.u_O7S_O);
-  phi_cos = Dot(c.n1_O, n2);
-  if (!std::isfinite(phi_sin) || !std::isfinite(phi_cos)) return false;
+  SwivelWrist w;
+  swivel_wrist(c, q7, w);
+  SwivelElbow e;
+  if (!swivel_elbow(w, branch >> 1, e)) return false;
+  array<double, 3> s5, s4, r4;
+  if (!swivel_cone(c, w, e, branch & 1, phi_cos, phi_sin, s5, s4, r4))
+    return false;
   if (!q) return true;
   array<double, 3> s3, s2;
   rotate_by_beta1_scaled(s4, r4, s3);
-  tmp = s3[1] * s3[1] + s3[0] * s3[0];
+  const double tmp = s3[1] * s3[1] + s3[0] * s3[0];
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = shoulder_axis_from_s3(s3, tmp);
   else
     s2 = shoulder_axis_from_q1(c.tuning.q1_sing);
-  const array<double, 6> lower = q_from_axes(s2, s3, s4, s5, s6, c.k_E_O);
+  const array<double, 6> lower = q_from_axes(s2, s3, s4, s5, w.s6, c.k_E_O);
   *q = {lower[0], lower[1], lower[2], lower[3], lower[4], lower[5], q7};
   for (double value : *q)
     if (!std::isfinite(value)) return false;
   return true;
 }
 
-// The same, with the swivel itself.
-static bool swivel_arm(const SwivelContext& c, const double q7,
-                       const int branch, double& phi,
-                       array<double, 7>* q = nullptr) {
-  double phi_cos, phi_sin;
-  if (!swivel_arm_cs(c, q7, branch, phi_cos, phi_sin, q)) return false;
-  phi = nanogeofik_atan::atan2(phi_sin, phi_cos);
-  return true;
+// The swivel of every branch at q7, as swivel_arm_cs() gives it; ok[branch]
+// false where one does not assemble.
+// Only the elbows in elbow_mask (bit 0 elbow-up, bit 1 elbow-down) are
+// assembled; the others are left not ok.
+static void swivel_arms_cs(const SwivelContext& c, const double q7,
+                           double phi_cos[kSwivelBranches],
+                           double phi_sin[kSwivelBranches],
+                           bool ok[kSwivelBranches],
+                           const unsigned int elbow_mask = 3) {
+  SwivelWrist w;
+  swivel_wrist(c, q7, w);
+  for (int elbow = 0; elbow < 2; ++elbow) {
+    SwivelElbow e;
+    const bool closes =
+        (elbow_mask >> elbow & 1) != 0 && swivel_elbow(w, elbow, e);
+    for (int cone = 0; cone < 2; ++cone) {
+      const int branch = 2 * elbow + cone;
+      array<double, 3> s5, s4, r4;
+      ok[branch] = closes && swivel_cone(c, w, e, cone, phi_cos[branch],
+                                         phi_sin[branch], s5, s4, r4);
+    }
+  }
 }
 
-// 1 - |sin(gamma)| of the joint-5 cone for `elbow` at q7, as swivel_arm()
+// Regula falsi keeping one end of its bracket twice running scales that
+// end's value by this (Anderson and Bjorck), from the value e that replaces
+// e_old at the other end: faster than Illinois's halving where the function
+// is near linear, and the same where it is not.
+static inline double anderson_bjorck(const double e, const double e_old) {
+  const double m = 1.0 - e / e_old;
+  return m > 0.0 ? m : 0.5;
+}
+
+// 1 - |sin(gamma)| of the joint-5 cone for `elbow` at q7, as swivel_elbow()
 // computes it before clamping: negative where the cone does not close.  NaN
 // if the triangle does not close.
 static double swivel_cone_margin(const SwivelContext& c, const double q7,
@@ -4271,17 +4486,22 @@ struct SwivelCandidate {
 class SwivelRootFinder {
  public:
   SwivelRootFinder(const SwivelContext& c, const double theta)
-      : c_(c), theta_(theta) {}
+      : c_(c), theta_cos_(cos(theta)), theta_sin_(sin(theta)) {}
 
   // The swivel error at q7 on `branch`; NaN if the arm does not assemble.
+  // The angle of the swivel turned back by theta, rather than a difference
+  // of angles: as accurate near theta as the swivel itself.
   double error(const double q7, const int branch, array<double, 7>* q = nullptr,
                const double period = TWO_PI) const {
-    double phi;
-    if (!swivel_arm(c_, q7, branch, phi, q)) return NAN;
-    return remainder(phi - theta_, period);
+    double phi_cos, phi_sin;
+    if (!swivel_arm_cs(c_, q7, branch, phi_cos, phi_sin, q)) return NAN;
+    const double e =
+        nanogeofik_atan::atan2(phi_sin * theta_cos_ - phi_cos * theta_sin_,
+                               phi_cos * theta_cos_ + phi_sin * theta_sin_);
+    return period == TWO_PI ? e : remainder(e, period);
   }
 
-  // Illinois regula falsi on a bracket whose errors differ in sign; adds the
+  // Regula falsi on a bracket whose errors differ in sign; adds the
   // root if it converges.  With `period` pi, errors are taken modulo pi, so
   // the bracket may hold the half turn of franka_swivel()'s orientation
   // flip; only a root at theta itself is kept.
@@ -4290,12 +4510,19 @@ class SwivelRootFinder {
     if (fabs(e_lo) <= SWIVEL_ROOT_TOL) return add(x_lo, branch);
     if (fabs(e_hi) <= SWIVEL_ROOT_TOL) return add(x_hi, branch);
     int side = 0;
-    double x = x_lo;
+    // The point nearest theta so far: near a straight elbow the swivel's
+    // round-off can leave the last step farther than an earlier one.
+    double best_x = fabs(e_lo) <= fabs(e_hi) ? x_lo : x_hi;
+    double best_e = std::min(fabs(e_lo), fabs(e_hi));
     for (int it = 0; it < SWIVEL_REFINE_ITERATIONS; ++it) {
-      x = (x_lo * e_hi - x_hi * e_lo) / (e_hi - e_lo);
+      const double x = (x_lo * e_hi - x_hi * e_lo) / (e_hi - e_lo);
       if (!(x_lo < x && x < x_hi)) break;
       const double e = error(x, branch, nullptr, period);
       if (!std::isfinite(e)) return;
+      if (fabs(e) <= best_e) {
+        best_x = x;
+        best_e = fabs(e);
+      }
       if (fabs(e) <= SWIVEL_ROOT_TOL) break;
       // Still far from theta on both sides: a jump of the swivel (see
       // swivel_rows()), not a root.
@@ -4303,18 +4530,18 @@ class SwivelRootFinder {
           fabs(e_hi) > kSwivelJumpError)
         return;
       if ((e < 0.0) == (e_lo < 0.0)) {
+        if (side == -1) e_hi *= anderson_bjorck(e, e_lo);
         x_lo = x;
         e_lo = e;
-        if (side == -1) e_hi *= 0.5;
         side = -1;
       } else {
+        if (side == 1) e_lo *= anderson_bjorck(e, e_hi);
         x_hi = x;
         e_hi = e;
-        if (side == 1) e_lo *= 0.5;
         side = 1;
       }
     }
-    add(x, branch);
+    add(best_x, branch);
   }
 
   // Around a local minimum of |error| at x[1] without a change of sign on
@@ -4388,7 +4615,7 @@ class SwivelRootFinder {
   }
 
   const SwivelContext& c_;
-  const double theta_;
+  const double theta_cos_, theta_sin_;
   array<SwivelCandidate, SWIVEL_MAX_CANDIDATES> candidates_;
   unsigned int count_ = 0;
 };
@@ -4428,79 +4655,69 @@ static unsigned int triangle_edges(const SwivelContext& c, const double length,
 
 // Merges edge points into a branch's samples, keeping them in increasing q7.
 // A point links to a neighbour on a side where the branch goes on assembling
-// and within a coarse sample of it.  Only the samples from the first point on
-// move.
+// and within a coarse sample of it; beside a point the sweep's own link gives
+// way, as its tests may have failed where the exact arm assembles.  A point
+// that repeats a neighbour to within rounding (an edge found twice, or on a
+// sample) is dropped: a near pair would spoil the tangent search's parabola.
+// Samples move in blocks, and only the links beside points change.
+template <unsigned int kMaxPoints>
 static void merge_edge_points(SwivelBranchSamples& b, SwivelEdgePoint* points,
-                              const unsigned int n_points,
-                              const double q7_step) {
+                              unsigned int n_points, const double q7_step) {
   if (n_points == 0) return;
   std::sort(points, points + n_points,
             [](const SwivelEdgePoint& u, const SwivelEdgePoint& v) {
               return u.x < v.x;
             });
-  vector<double>& x = b.x;
-  vector<unsigned char>& link = b.link;
-  const size_t n = x.size();
-  const size_t first =
-      std::upper_bound(x.begin(), x.end(), points[0].x) - x.begin();
-  x.resize(n + n_points);
-  b.phi_cos.resize(n + n_points);
-  b.phi_sin.resize(n + n_points);
-  link.resize(n + n_points);
-  // While merging, a point's link holds kPoint and the sides it links on.
-  constexpr unsigned char kPoint = 2, kBelow = 4, kAbove = 8;
-  size_t i = n, k = n + n_points;
-  unsigned int j = n_points;
-  while (j > 0) {
-    --k;
-    if (i > first && x[i - 1] > points[j - 1].x) {
-      --i;
-      x[k] = x[i];
-      b.phi_cos[k] = b.phi_cos[i];
-      b.phi_sin[k] = b.phi_sin[i];
-      link[k] = link[i];
-    } else {
-      --j;
-      x[k] = points[j].x;
-      b.phi_cos[k] = points[j].phi_cos;
-      b.phi_sin[k] = points[j].phi_sin;
-      link[k] = kPoint | (points[j].below ? kBelow : 0) |
-                (points[j].above ? kAbove : 0);
-    }
-  }
-  // Drop points that repeat a neighbour to within rounding (an edge found
-  // twice, or on a sample): a near pair would spoil the tangent search's
-  // parabola.
-  auto repeats = [&](const size_t m, const size_t prev) {
-    return x[m] - x[prev] <= 1e-12 * (1.0 + fabs(x[m]));
+  auto repeats = [](const double lo, const double hi) {
+    return hi - lo <= 1e-12 * (1.0 + fabs(hi));
   };
-  size_t kept = first;
-  for (size_t m = first; m < n + n_points; ++m) {
-    if (kept > 0 && repeats(m, kept - 1)) {
-      if (link[m] & kPoint) continue;
-      if (link[kept - 1] & kPoint) --kept;  // the sample replaces the point
+  const size_t n = b.size();
+  // Where each kept point goes among the samples.
+  size_t at[kMaxPoints];
+  unsigned int kept = 0;
+  for (unsigned int j = 0; j < n_points; ++j) {
+    const double x = points[j].x;
+    const size_t i = std::upper_bound(b.x, b.x + n, x) - b.x;
+    if ((i > 0 && repeats(b.x[i - 1], x)) || (i < n && repeats(x, b.x[i])) ||
+        (kept > 0 && repeats(points[kept - 1].x, x)))
+      continue;
+    points[kept] = points[j];
+    at[kept++] = i;
+  }
+  b.resize(n + kept);
+  size_t end = n;
+  for (unsigned int j = kept; j-- > 0;) {
+    const size_t start = at[j];
+    std::copy_backward(b.x + start, b.x + end, b.x + end + j + 1);
+    std::copy_backward(b.phi_cos + start, b.phi_cos + end,
+                       b.phi_cos + end + j + 1);
+    std::copy_backward(b.phi_sin + start, b.phi_sin + end,
+                       b.phi_sin + end + j + 1);
+    std::copy_backward(b.link + start, b.link + end, b.link + end + j + 1);
+    const size_t k = start + j;
+    b.x[k] = points[j].x;
+    b.phi_cos[k] = points[j].phi_cos;
+    b.phi_sin[k] = points[j].phi_sin;
+    end = start;
+  }
+  // Point j now sits at at[j] + j.
+  auto relink = [&](const size_t m, const int below_point, const int point) {
+    // below_point, point: index of the point at m - 1 and at m, or -1.
+    if (m == 0) {
+      b.link[0] = 0;
+      return;
     }
-    x[kept] = x[m];
-    b.phi_cos[kept] = b.phi_cos[m];
-    b.phi_sin[kept] = b.phi_sin[m];
-    link[kept] = link[m];
-    ++kept;
+    const bool from_below = below_point < 0 || points[below_point].above;
+    const bool to_above = point < 0 || points[point].below;
+    b.link[m] = from_below && to_above && b.x[m] - b.x[m - 1] <= q7_step;
+  };
+  for (unsigned int j = 0; j < kept; ++j) {
+    const size_t k = at[j] + j;
+    const bool point_below = j > 0 && at[j - 1] + j - 1 == k - 1;
+    const bool point_above = j + 1 < kept && at[j + 1] + j + 1 == k + 1;
+    relink(k, point_below ? int(j) - 1 : -1, int(j));
+    if (k + 1 < n + kept && !point_above) relink(k + 1, int(j), -1);
   }
-  x.resize(kept);
-  b.phi_cos.resize(kept);
-  b.phi_sin.resize(kept);
-  link.resize(kept);
-  // Relink, from the end so each entry's neighbour below still holds its
-  // kind.  Beside a point the sweep's own link gives way: its tests may
-  // have failed where the exact arm assembles.
-  for (size_t m = kept - 1; m >= (first > 0 ? first : 1); --m) {
-    const unsigned char below = link[m - 1], self = link[m];
-    if (!((below | self) & kPoint)) continue;
-    const bool from_below = !(below & kPoint) || (below & kAbove);
-    const bool to_above = !(self & kPoint) || (self & kBelow);
-    link[m] = from_below && to_above && x[m] - x[m - 1] <= q7_step;
-  }
-  if (link[0] & kPoint) link[0] = 0;
 }
 
 // Finds, once per sweep, the edges of the triangle and of the joint-5 cone,
@@ -4570,6 +4787,22 @@ static void swivel_locate_edges(const SwivelContext& c,
       add(x_edge + (x_in - x_edge) * u * u, branch, true, true);
     }
   };
+  // The same for the branches in `branches`, evaluated together.
+  auto add_between_all = [&](const double x_edge, const double x_in,
+                             const unsigned int branches) {
+    const unsigned int elbows =
+        (branches & 3 ? 1u : 0u) | (branches & 12 ? 2u : 0u);
+    for (int k = 1; k < kSwivelEdgeSteps; ++k) {
+      const double u = static_cast<double>(k) / kSwivelEdgeSteps;
+      const double x = x_edge + (x_in - x_edge) * u * u;
+      double at_cos[kSwivelBranches], at_sin[kSwivelBranches];
+      bool at_ok[kSwivelBranches];
+      swivel_arms_cs(c, x, at_cos, at_sin, at_ok, elbows);
+      for (int branch = 0; branch < kSwivelBranches; ++branch)
+        if ((branches >> branch & 1) && at_ok[branch])
+          add_point(x, {at_cos[branch], at_sin[branch]}, branch, true, true);
+    }
+  };
 
   // The triangle's edges, in closed form; there the two elbows meet.  Add
   // each with a point two fine spacings inside it, on either side.  If the
@@ -4590,13 +4823,27 @@ static void swivel_locate_edges(const SwivelContext& c,
       // Outside the triangle no branch assembles.
       if (!(wrist_length(x_in) < b1 + b2 && wrist_length(x_in) > fabs(b1 - b2)))
         continue;
+      const double x_out = edges[k] + side * 1e-12 * (1.0 + fabs(edges[k]));
+      // All four branches at once where they share the points: they share
+      // most of the arm.
+      double edge_cos[kSwivelBranches], edge_sin[kSwivelBranches];
+      double in_cos[kSwivelBranches], in_sin[kSwivelBranches];
+      bool edge_oks[kSwivelBranches], in_oks[kSwivelBranches];
+      swivel_arms_cs(c, x_out, edge_cos, edge_sin, edge_oks);
+      swivel_arms_cs(c, x_in, in_cos, in_sin, in_oks);
+      unsigned int regular = 0;
       for (int branch = 0; branch < kSwivelBranches; ++branch) {
-        const double x_out = edges[k] + side * 1e-12 * (1.0 + fabs(edges[k]));
         double x_edge = x_out, x_inner = x_in;
-        Swivel phi_edge, phi_inner;
-        const bool edge_ok = arm(x_edge, branch, phi_edge);
-        const bool in_ok = arm(x_inner, branch, phi_inner);
+        Swivel phi_edge = {edge_cos[branch], edge_sin[branch]};
+        Swivel phi_inner = {in_cos[branch], in_sin[branch]};
+        const bool edge_ok = edge_oks[branch], in_ok = in_oks[branch];
         if (!edge_ok && !in_ok) continue;
+        if (edge_ok && in_ok) {
+          regular |= 1u << branch;
+          add_point(x_edge, phi_edge, branch, side < 0, side > 0);
+          add_point(x_inner, phi_inner, branch, true, true);
+          continue;
+        }
         // The cone may close first; or, in a sliver narrower than the
         // spacing, close again before x_in.
         if (!edge_ok) {
@@ -4615,6 +4862,7 @@ static void swivel_locate_edges(const SwivelContext& c,
                   in_ok || side < 0);
         add_between(x_edge, x_inner, branch);
       }
+      if (regular) add_between_all(x_out, x_in, regular);
     }
   }
 
@@ -4633,28 +4881,36 @@ static void swivel_locate_edges(const SwivelContext& c,
       const double m = swivel_cone_margin(c, x, edge.elbow);
       if (!std::isfinite(m)) break;
       if (m >= 0.0) {
+        if (side == 1) m_out *= anderson_bjorck(m, m_in);
         x_in = x;
         m_in = m;
-        if (side == 1) m_out *= 0.5;
         side = 1;
       } else {
+        if (side == -1) m_in *= anderson_bjorck(m, m_out);
         x_out = x;
         m_out = m;
-        if (side == -1) m_in *= 0.5;
         side = -1;
       }
       if (m == 0.0) break;
     }
     if (fabs(x_in - edge.x_valid) <= 1e-12 * (1.0 + fabs(x_in))) continue;
     const bool below = x_in > edge.x_valid;
-    for (int cone = 0; cone < 2; ++cone)
-      if (add(x_in, 2 * edge.elbow + cone, below, !below))
-        add_between(x_in, edge.x_valid, 2 * edge.elbow + cone);
+    double at_cos[kSwivelBranches], at_sin[kSwivelBranches];
+    bool at_ok[kSwivelBranches];
+    swivel_arms_cs(c, x_in, at_cos, at_sin, at_ok, 1u << edge.elbow);
+    unsigned int added = 0;
+    for (int cone = 0; cone < 2; ++cone) {
+      const int branch = 2 * edge.elbow + cone;
+      if (!at_ok[branch]) continue;
+      add_point(x_in, {at_cos[branch], at_sin[branch]}, branch, below, !below);
+      added |= 1u << branch;
+    }
+    if (added) add_between_all(x_in, edge.x_valid, added);
   }
 
   for (int branch = 0; branch < kSwivelBranches; ++branch)
-    merge_edge_points(samples.branches[branch], points[branch],
-                      n_points[branch], q7_step);
+    merge_edge_points<kMaxPoints>(samples.branches[branch], points[branch],
+                                  n_points[branch], q7_step);
 }
 
 // Three neighbouring samples of a branch, the middle one nearest theta and
@@ -4694,41 +4950,67 @@ static unsigned int swivel_rows(const SwivelContext& c,
   auto angle = [](const double es, const double ec) {
     return -nanogeofik_swivel_atan2(es, ec);
   };
+  // Most samples bring none of these; a vectorized pass over a chunk of
+  // samples flags those that may (a change of sign of es or ec from the
+  // last sample, or the last sample within the band), and only those take
+  // the tests below.
+  constexpr size_t kChunk = 64;
   for (int branch = 0; branch < kSwivelBranches; ++branch) {
     const SwivelBranchSamples& b = samples.branches[branch];
-    const size_t n = b.x.size();
-    // The last two samples, and how many of them neighbour the current one.
-    double es0 = 0, ec0 = 0, t0 = 0, es1 = 0, ec1 = 0, t1 = 0;
-    bool near0 = false, near1 = false;
-    int run = 0;
-    for (size_t i = 0; i < n; ++i) {
-      const double es = theta_sin * b.phi_cos[i] - theta_cos * b.phi_sin[i];
-      const double ec = theta_cos * b.phi_cos[i] + theta_sin * b.phi_sin[i];
-      const bool near = ec > 0.0;
-      const double t = near ? es / ec : 0.0;
-      run = b.link[i] ? (run < 2 ? run + 1 : 2) : 0;
-      if (run >= 1 && (es < 0.0) != (es1 < 0.0) &&
-          (es * ec1 - ec * es1 > 0.0) == (es >= 0.0)) {
-        finder.bracketed(b.x[i - 1], angle(es1, ec1), b.x[i], angle(es, ec),
-                         branch);
-      } else if (run >= 1 && (ec < 0.0) != (ec1 < 0.0) &&
-                 (es * ec < 0.0) != (es1 * ec1 < 0.0) &&
-                 fabs(es) < kSwivelFlipTan * fabs(ec) &&
-                 fabs(es1) < kSwivelFlipTan * fabs(ec1)) {
-        finder.bracketed(b.x[i - 1], -atan(es1 / ec1), b.x[i], -atan(es / ec),
-                         branch, PI);
-      } else if (run >= 1 && near && near1) {
-        if (run == 2 && near0 && fabs(t1) < TAN_ERR_THRESH &&
-            fabs(t1) <= fabs(t0) && fabs(t1) <= fabs(t) &&
-            (t0 < 0.0) == (t1 < 0.0) && n_tangents < kSwivelMaxTangents) {
-          tangents[n_tangents++] = {
-              {b.x[i - 2], b.x[i - 1], b.x[i]},
-              {angle(es0, ec0), angle(es1, ec1), angle(es, ec)},
-              branch};
+    const size_t n = b.size();
+    // es and ec from two samples before the chunk on; zero before the first.
+    double es[kChunk + 2] = {}, ec[kChunk + 2] = {};
+    for (size_t start = 0; start < n; start += kChunk) {
+      const size_t len = n - start < kChunk ? n - start : kChunk;
+      const double* phi_cos = b.phi_cos + start;
+      const double* phi_sin = b.phi_sin + start;
+      for (size_t k = 0; k < len; ++k) {
+        es[k + 2] = theta_sin * phi_cos[k] - theta_cos * phi_sin[k];
+        ec[k + 2] = theta_cos * phi_cos[k] + theta_sin * phi_sin[k];
+      }
+      unsigned char flagged[kChunk];
+      const unsigned char* link = b.link + start;
+      for (size_t k = 0; k < len; ++k) {
+        const double e1 = es[k + 1], c1 = ec[k + 1];
+        const double e = es[k + 2], cc = ec[k + 2];
+        flagged[k] =
+            link[k] & (((e < 0.0) != (e1 < 0.0)) | ((cc < 0.0) != (c1 < 0.0)) |
+                       ((c1 > 0.0) & (fabs(e1) < TAN_ERR_THRESH * c1)));
+      }
+      for (size_t k = 0; k < len; ++k) {
+        if (!flagged[k]) continue;
+        const size_t i = start + k;
+        const double es0 = es[k], ec0 = ec[k], es1 = es[k + 1], ec1 = ec[k + 1];
+        const double e = es[k + 2], cc = ec[k + 2];
+        // Neighbours of the current sample among the last two.
+        const int run = i >= 1 && b.link[i - 1] ? 2 : 1;
+        const bool crossed = (e < 0.0) != (es1 < 0.0);
+        if (crossed && (e * ec1 - cc * es1 > 0.0) == (e >= 0.0)) {
+          finder.bracketed(b.x[i - 1], angle(es1, ec1), b.x[i], angle(e, cc),
+                           branch);
+        } else if ((cc < 0.0) != (ec1 < 0.0)) {
+          if ((e * cc < 0.0) != (es1 * ec1 < 0.0) &&
+              fabs(e) < kSwivelFlipTan * fabs(cc) &&
+              fabs(es1) < kSwivelFlipTan * fabs(ec1))
+            finder.bracketed(b.x[i - 1], -atan(es1 / ec1), b.x[i],
+                             -atan(e / cc), branch, PI);
+        } else if (run == 2 && ec1 > 0.0 && fabs(es1) < TAN_ERR_THRESH * ec1 &&
+                   cc > 0.0 && ec0 > 0.0 && (es0 < 0.0) == (es1 < 0.0) &&
+                   n_tangents < kSwivelMaxTangents) {
+          // Within the band and no farther from theta than either
+          // neighbour: |t1| <= |t0| and |t1| <= |t| for t = es / ec, with
+          // every ec positive.
+          const double t0 = es0 / ec0, t1 = es1 / ec1, t = e / cc;
+          if (fabs(t1) <= fabs(t0) && fabs(t1) <= fabs(t))
+            tangents[n_tangents++] = {
+                {b.x[i - 2], b.x[i - 1], b.x[i]},
+                {angle(es0, ec0), angle(es1, ec1), angle(e, cc)},
+                branch};
         }
       }
-      es0 = es1, ec0 = ec1, t0 = t1, near0 = near1;
-      es1 = es, ec1 = ec, t1 = t, near1 = near;
+      // Carry the chunk's last two samples into the next.
+      es[0] = es[len], ec[0] = ec[len];
+      es[1] = es[len + 1], ec[1] = ec[len + 1];
     }
   }
 

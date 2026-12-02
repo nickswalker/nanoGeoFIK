@@ -267,7 +267,7 @@ unsigned int franka_J_ik_swivel(
 
 // And the 16-row forms of both, and franka_ik_swivel_nearest(plan, ...).
 ```
-Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a quarter of a direct call (4.3 µs against 17.8 µs on a Ryzen AI 9 HX 370 laptop; planning costs about one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
+Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a fifth of a direct call (2.7 µs against 14.5 µs on a Ryzen AI 9 HX 370 laptop with GCC; planning costs about one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
 
 * The rows are identical, bit for bit, to `franka_ik_swivel(r, ROE, theta, qsols, tuning)` (and likewise for the 16-row, Jacobian and nearest variants).
 * The plan keeps `tuning` (limits, `q1_sing`, sweep resolution) for every solve from it.
