@@ -197,12 +197,14 @@ void franka_ik_q7_sweep(const std::array<double, 3>& r,
 /**
  * @brief IK with swivel angle as free variable using stereographic SEW.
  *
- * Sweeps joint 7's range (tuning.n_points samples, refined near the elbow
- * triangle's and the joint-5 cone's edges), over both elbow assemblies, and
- * refines every root against the exact swivel: each returned arm holds theta
- * to 1e-10 rad.  Returns up to 4 arms, each followed by its shoulder flip;
- * when a pose has more, those with a row inside the joint limits come first.
- * To solve one pose at many swivel angles, see franka_plan_swivel().
+ * Numerical: sweeps joint 7's range with tuning.n_points samples, then
+ * refines each root until the arm's swivel matches theta to 1e-10 rad
+ * (1e-8 near q5 = +-pi/2 or a straight elbow).
+ * Returns up to 4 arms, each followed by its shoulder flip, preferring arms
+ * within the joint limits.  A pose can have up to 8 arms at one swivel: the
+ * 16-row overload returns them all, and franka_ik_swivel_nearest() the 4
+ * nearest a seed.  To solve one pose at many swivel angles, see
+ * franka_plan_swivel().
  * @param r         position of frame E with respect to frame O.
  * @param ROE       rotation matrix of frame E with respect to frame O
  * (row-major).
@@ -217,6 +219,32 @@ unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                               const double theta,
                               std::array<std::array<double, 7>, 8>& qsols,
                               const SolverTuning& tuning = {});
+
+/**
+ * @brief franka_ik_swivel() with room for 8 arms (16 rows): every arm found,
+ * elbow-up first, then by q7, each followed by its shoulder flip.
+ */
+unsigned int franka_ik_swivel(const std::array<double, 3>& r,
+                              const std::array<double, 9>& ROE,
+                              const double theta,
+                              std::array<std::array<double, 7>, 16>& qsols,
+                              const SolverTuning& tuning = {});
+
+/**
+ * @brief The 4 arms at swivel theta nearest a seed configuration, such as
+ * the robot's current joints.
+ *
+ * Solves as the 16-row franka_ik_swivel() does, then keeps the 4 arms with a
+ * row nearest q_seed (Euclidean distance in joint space, each difference
+ * wrapped to [-pi, pi] when the tuning does not hold the joints to limits),
+ * nearest first, each followed by its shoulder flip.  Arms with no row
+ * inside the limits come last.  A non-finite seed yields no rows.
+ */
+unsigned int franka_ik_swivel_nearest(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double theta, const std::array<double, 7>& q_seed,
+    std::array<std::array<double, 7>, 8>& qsols,
+    const SolverTuning& tuning = {});
 
 /**
  * @brief A pose's swivel sweep, computed once to solve the pose at many
@@ -258,6 +286,16 @@ SwivelPlan franka_plan_swivel(const std::array<double, 3>& r,
  */
 unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
                               std::array<std::array<double, 7>, 8>& qsols);
+unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
+                              std::array<std::array<double, 7>, 16>& qsols);
+
+/**
+ * @brief franka_ik_swivel_nearest() for a planned pose.
+ */
+unsigned int franka_ik_swivel_nearest(
+    const SwivelPlan& plan, const double theta,
+    const std::array<double, 7>& q_seed,
+    std::array<std::array<double, 7>, 8>& qsols);
 
 // ============================================================================
 // Joint + Jacobian Inverse Kinematics Solvers
@@ -324,6 +362,13 @@ unsigned int franka_J_ik_swivel(
     std::array<std::array<double, 7>, 8>& qsols, const Output output,
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
+unsigned int franka_J_ik_swivel(
+    const std::array<double, 3>& r, const std::array<double, 9>& ROE,
+    const double theta,
+    std::array<std::array<std::array<double, 6>, 7>, 16>& Jsols,
+    std::array<std::array<double, 7>, 16>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector,
+    const SolverTuning& tuning = {});
 
 /**
  * @brief franka_J_ik_swivel() for a planned pose.
@@ -332,6 +377,11 @@ unsigned int franka_J_ik_swivel(
     const SwivelPlan& plan, const double theta,
     std::array<std::array<std::array<double, 6>, 7>, 8>& Jsols,
     std::array<std::array<double, 7>, 8>& qsols, const Output output,
+    const Frame Jacobian_ee = Frame::EndEffector);
+unsigned int franka_J_ik_swivel(
+    const SwivelPlan& plan, const double theta,
+    std::array<std::array<std::array<double, 6>, 7>, 16>& Jsols,
+    std::array<std::array<double, 7>, 16>& qsols, const Output output,
     const Frame Jacobian_ee = Frame::EndEffector);
 
 // ============================================================================

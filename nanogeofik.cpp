@@ -450,14 +450,16 @@ static bool valid_ik_input(const array<double, 3>& r,
   return det > 0.0;
 }
 
-static unsigned int reject_input(array<array<double, 7>, 8>& qsols) {
+template <size_t N>
+static unsigned int reject_input(array<array<double, 7>, N>& qsols) {
   NANOGEOFIK_LOG("ERROR: invalid input");
   for (auto& row : qsols) fill(row.begin(), row.end(), NAN);
   return 0;
 }
 
-static unsigned int reject_input(array<array<array<double, 6>, 7>, 8>& Jsols,
-                                 array<array<double, 7>, 8>& qsols) {
+template <size_t N>
+static unsigned int reject_input(array<array<array<double, 6>, 7>, N>& Jsols,
+                                 array<array<double, 7>, N>& qsols) {
   for (auto& J : Jsols)
     for (auto& row : J) fill(row.begin(), row.end(), NAN);
   return reject_input(qsols);
@@ -470,11 +472,12 @@ static bool supported_jacobian_frame(const Frame frame) {
 }
 
 // Any other frame: NaN-fill both outputs and report no solutions.
+template <size_t N>
 static unsigned int reject_jacobian_frame(
-    array<array<array<double, 6>, 7>, 8>& Jsols,
-    array<array<double, 7>, 8>& qsols) {
+    array<array<array<double, 6>, 7>, N>& Jsols,
+    array<array<double, 7>, N>& qsols) {
   NANOGEOFIK_LOG("ERROR: Jacobian frame must be EndEffector, Flange or Link6");
-  for (unsigned int i = 0; i < 8; ++i) {
+  for (unsigned int i = 0; i < N; ++i) {
     fill(qsols[i].begin(), qsols[i].end(), NAN);
     for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
   }
@@ -4666,11 +4669,12 @@ constexpr unsigned int kSwivelMaxTangents = 32;
 constexpr double kSwivelFlipTan = 2.0;
 
 // Locates the arms at swivel theta from a sweep's samples, and writes up to
-// four of them and their shoulder flips to rows.
+// N / 2 of them, each followed by its shoulder flip, to rows.
+template <size_t N>
 static unsigned int swivel_rows(const SwivelContext& c,
                                 const SwivelSamples& samples,
                                 const double theta,
-                                array<array<double, 7>, 8>& rows) {
+                                array<array<double, 7>, N>& rows) {
   SwivelRootFinder finder(c, theta);
   const double theta_sin = sin(theta), theta_cos = cos(theta);
 
@@ -4745,7 +4749,7 @@ static unsigned int swivel_rows(const SwivelContext& c,
       finder.extremum(x, e, tangent.branch);
   }
 
-  // Select up to four arms: those with a row within the limits first, then
+  // Select up to N / 2 arms: those with a row within the limits first, then
   // elbow-up before elbow-down, then by q7.
   const unsigned int count = finder.count();
   unsigned int order[SWIVEL_MAX_CANDIDATES];
@@ -4775,7 +4779,8 @@ static unsigned int swivel_rows(const SwivelContext& c,
     if (finder[a].q7 != finder[b].q7) return finder[a].q7 < finder[b].q7;
     return finder[a].branch < finder[b].branch;
   });
-  unsigned int n_order = count < 4 ? count : 4;
+  constexpr unsigned int kArms = N / 2;
+  const unsigned int n_order = count < kArms ? count : kArms;
   // Return the kept arms elbow by elbow, in q7 order.
   std::sort(order, order + n_order, [&](const unsigned a, const unsigned b) {
     if (finder[a].branch >> 1 != finder[b].branch >> 1)
@@ -4791,7 +4796,7 @@ static unsigned int swivel_rows(const SwivelContext& c,
     rows[2 * k + 1] = {flipped[0], flipped[1], flipped[2], q[3],
                        q[4],       q[5],       q[6]};
   }
-  for (unsigned int k = 2 * n_order; k < 8; ++k)
+  for (unsigned int k = 2 * n_order; k < N; ++k)
     fill(rows[k].begin(), rows[k].end(), NAN);
   return 2 * n_order;
 }
@@ -4818,10 +4823,11 @@ static SwivelSamples& swivel_scratch() {
   return samples;
 }
 
+template <size_t N>
 static unsigned int swivel_solve(const array<double, 3>& r,
                                  const array<double, 9>& ROE,
                                  const double theta,
-                                 array<array<double, 7>, 8>& rows,
+                                 array<array<double, 7>, N>& rows,
                                  const SolverTuning& tuning) {
   SwivelSamples& samples = swivel_scratch();
   SwivelContext c;
@@ -4833,19 +4839,23 @@ static unsigned int swivel_solve(const array<double, 3>& r,
 }
 
 // Joint limits on raw rows, and the Jacobian variants' outputs from them.
+template <size_t N>
 static unsigned int swivel_finish(const unsigned int n,
-                                  array<array<double, 7>, 8>& rows,
+                                  array<array<double, 7>, N>& rows,
                                   const SolverTuning& tuning) {
   for (unsigned int k = 0; k < n; ++k) check_limits(rows[k], 7, tuning);
   return n;
 }
 
-static unsigned int swivel_finish_J(
-    const unsigned int n, const array<array<double, 7>, 8>& rows,
-    array<array<array<double, 6>, 7>, 8>& Jsols,
-    array<array<double, 7>, 8>& qsols, const bool joint_angles,
-    const Frame Jacobian_ee, const SolverTuning& tuning) {
-  for (unsigned int k = 0; k < 8; ++k) {
+template <size_t N>
+static unsigned int swivel_finish_J(const unsigned int n,
+                                    const array<array<double, 7>, N>& rows,
+                                    array<array<array<double, 6>, 7>, N>& Jsols,
+                                    array<array<double, 7>, N>& qsols,
+                                    const bool joint_angles,
+                                    const Frame Jacobian_ee,
+                                    const SolverTuning& tuning) {
+  for (unsigned int k = 0; k < N; ++k) {
     if (k < n && k % 2 == 0) {
       Jsols[k] = J_from_q(rows[k], Jacobian_ee);
     } else if (k < n) {
@@ -4864,10 +4874,10 @@ static unsigned int swivel_finish_J(
   return n;
 }
 
-NANOGEOFIK_TARGET_CLONES
-unsigned int franka_ik_swivel(const array<double, 3>& r,
+template <size_t N>
+static unsigned int swivel_ik(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
-                              array<array<double, 7>, 8>& qsols,
+                              array<array<double, 7>, N>& qsols,
                               const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE, theta)) return reject_input(qsols);
   if (!swivel_tuning_ok(tuning)) {
@@ -4876,6 +4886,22 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   }
   return swivel_finish(swivel_solve(r, ROE, theta, qsols, tuning), qsols,
                        tuning);
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_ik_swivel(const array<double, 3>& r,
+                              const array<double, 9>& ROE, const double theta,
+                              array<array<double, 7>, 8>& qsols,
+                              const SolverTuning& tuning) {
+  return swivel_ik(r, ROE, theta, qsols, tuning);
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_ik_swivel(const array<double, 3>& r,
+                              const array<double, 9>& ROE, const double theta,
+                              array<array<double, 7>, 16>& qsols,
+                              const SolverTuning& tuning) {
+  return swivel_ik(r, ROE, theta, qsols, tuning);
 }
 
 double franka_swivel(const array<double, 7>& q) {
@@ -5482,17 +5508,17 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
 // Swivel angle (Jacobian)
 // ============================================================================
 
-NANOGEOFIK_TARGET_CLONES
-unsigned int franka_J_ik_swivel(const array<double, 3>& r,
+template <size_t N>
+static unsigned int swivel_J_ik(const array<double, 3>& r,
                                 const array<double, 9>& ROE, const double theta,
-                                array<array<array<double, 6>, 7>, 8>& Jsols,
-                                array<array<double, 7>, 8>& qsols,
+                                array<array<array<double, 6>, 7>, N>& Jsols,
+                                array<array<double, 7>, N>& qsols,
                                 const Output output, const Frame Jacobian_ee,
                                 const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE, theta)) return reject_input(Jsols, qsols);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
-  array<array<double, 7>, 8> rows;
+  array<array<double, 7>, N> rows;
   unsigned int n = 0;
   if (swivel_tuning_ok(tuning)) {
     n = swivel_solve(r, ROE, theta, rows, tuning);
@@ -5502,6 +5528,26 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   return swivel_finish_J(n, rows, Jsols, qsols,
                          output == Output::JointsAndJacobian, Jacobian_ee,
                          tuning);
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_J_ik_swivel(const array<double, 3>& r,
+                                const array<double, 9>& ROE, const double theta,
+                                array<array<array<double, 6>, 7>, 8>& Jsols,
+                                array<array<double, 7>, 8>& qsols,
+                                const Output output, const Frame Jacobian_ee,
+                                const SolverTuning& tuning) {
+  return swivel_J_ik(r, ROE, theta, Jsols, qsols, output, Jacobian_ee, tuning);
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_J_ik_swivel(const array<double, 3>& r,
+                                const array<double, 9>& ROE, const double theta,
+                                array<array<array<double, 6>, 7>, 16>& Jsols,
+                                array<array<double, 7>, 16>& qsols,
+                                const Output output, const Frame Jacobian_ee,
+                                const SolverTuning& tuning) {
+  return swivel_J_ik(r, ROE, theta, Jsols, qsols, output, Jacobian_ee, tuning);
 }
 
 // ---------------------------------------------------------------------------
@@ -5538,9 +5584,10 @@ SwivelPlan franka_plan_swivel(const array<double, 3>& r,
   return SwivelPlan(std::move(impl));
 }
 
+template <size_t N>
 static unsigned int swivel_solve_planned(const SwivelPlan& plan,
                                          const double theta,
-                                         array<array<double, 7>, 8>& rows) {
+                                         array<array<double, 7>, N>& rows) {
   const SwivelPlan::Impl* p = plan.impl();
   if (!p || !p->reachable) {
     for (auto& row : rows) fill(row.begin(), row.end(), NAN);
@@ -5553,28 +5600,131 @@ static bool valid_swivel_parameter(const double theta) {
   return fabs(theta) <= MAX_REDUNDANCY_PARAMETER;
 }
 
-unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
-                              array<array<double, 7>, 8>& qsols) {
+template <size_t N>
+static unsigned int swivel_ik_planned(const SwivelPlan& plan,
+                                      const double theta,
+                                      array<array<double, 7>, N>& qsols) {
   if (!valid_swivel_parameter(theta)) return reject_input(qsols);
   const unsigned int n = swivel_solve_planned(plan, theta, qsols);
   return plan.impl() ? swivel_finish(n, qsols, plan.impl()->context.tuning)
                      : n;
 }
 
-unsigned int franka_J_ik_swivel(const SwivelPlan& plan, const double theta,
-                                array<array<array<double, 6>, 7>, 8>& Jsols,
-                                array<array<double, 7>, 8>& qsols,
-                                const Output output, const Frame Jacobian_ee) {
+unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
+                              array<array<double, 7>, 8>& qsols) {
+  return swivel_ik_planned(plan, theta, qsols);
+}
+
+unsigned int franka_ik_swivel(const SwivelPlan& plan, const double theta,
+                              array<array<double, 7>, 16>& qsols) {
+  return swivel_ik_planned(plan, theta, qsols);
+}
+
+template <size_t N>
+static unsigned int swivel_J_ik_planned(
+    const SwivelPlan& plan, const double theta,
+    array<array<array<double, 6>, 7>, N>& Jsols,
+    array<array<double, 7>, N>& qsols, const Output output,
+    const Frame Jacobian_ee) {
   if (!valid_swivel_parameter(theta)) return reject_input(Jsols, qsols);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
-  array<array<double, 7>, 8> rows;
+  array<array<double, 7>, N> rows;
   const unsigned int n = swivel_solve_planned(plan, theta, rows);
   const SolverTuning tuning =
       plan.impl() ? plan.impl()->context.tuning : SolverTuning{};
   return swivel_finish_J(n, rows, Jsols, qsols,
                          output == Output::JointsAndJacobian, Jacobian_ee,
                          tuning);
+}
+
+unsigned int franka_J_ik_swivel(const SwivelPlan& plan, const double theta,
+                                array<array<array<double, 6>, 7>, 8>& Jsols,
+                                array<array<double, 7>, 8>& qsols,
+                                const Output output, const Frame Jacobian_ee) {
+  return swivel_J_ik_planned(plan, theta, Jsols, qsols, output, Jacobian_ee);
+}
+
+unsigned int franka_J_ik_swivel(const SwivelPlan& plan, const double theta,
+                                array<array<array<double, 6>, 7>, 16>& Jsols,
+                                array<array<double, 7>, 16>& qsols,
+                                const Output output, const Frame Jacobian_ee) {
+  return swivel_J_ik_planned(plan, theta, Jsols, qsols, output, Jacobian_ee);
+}
+
+// ---------------------------------------------------------------------------
+// Swivel arms nearest a seed
+// ---------------------------------------------------------------------------
+// Keeps the four arms of `all` (n rows, limits applied) with a row nearest
+// q_seed, nearest first, each followed by its shoulder flip.  Distances are
+// Euclidean in joint space; where the joints are not held to limits, each
+// difference is wrapped to [-pi, pi].
+static unsigned int swivel_keep_nearest(const array<array<double, 7>, 16>& all,
+                                        const unsigned int n,
+                                        const array<double, 7>& q_seed,
+                                        const SolverTuning& tuning,
+                                        array<array<double, 7>, 8>& qsols) {
+  const bool wrap =
+      tuning.limit_preset == LimitPreset::None || !tuning.check_joint_limits;
+  const unsigned int arms = n / 2;
+  double distance[8];
+  unsigned int order[8];
+  for (unsigned int a = 0; a < arms; ++a) {
+    order[a] = a;
+    distance[a] = INFINITY;
+    for (unsigned int k = 2 * a; k < 2 * a + 2; ++k) {
+      double d = 0.0;
+      for (int j = 0; j < 7; ++j) {
+        const double dq = wrap ? remainder(all[k][j] - q_seed[j], TWO_PI)
+                               : all[k][j] - q_seed[j];
+        d += dq * dq;
+      }
+      if (d < distance[a]) distance[a] = d;  // false for a NaN row
+    }
+  }
+  std::stable_sort(order, order + arms,
+                   [&](const unsigned a, const unsigned b) {
+                     return distance[a] < distance[b];
+                   });
+  const unsigned int kept = arms < 4 ? arms : 4;
+  for (unsigned int a = 0; a < kept; ++a) {
+    qsols[2 * a] = all[2 * order[a]];
+    qsols[2 * a + 1] = all[2 * order[a] + 1];
+  }
+  for (unsigned int k = 2 * kept; k < 8; ++k)
+    fill(qsols[k].begin(), qsols[k].end(), NAN);
+  return 2 * kept;
+}
+
+static bool finite_seed(const array<double, 7>& q_seed) {
+  for (double v : q_seed)
+    if (!std::isfinite(v)) return false;
+  return true;
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_ik_swivel_nearest(const array<double, 3>& r,
+                                      const array<double, 9>& ROE,
+                                      const double theta,
+                                      const array<double, 7>& q_seed,
+                                      array<array<double, 7>, 8>& qsols,
+                                      const SolverTuning& tuning) {
+  if (!finite_seed(q_seed)) return reject_input(qsols);
+  array<array<double, 7>, 16> all;
+  const unsigned int n = swivel_ik(r, ROE, theta, all, tuning);
+  return swivel_keep_nearest(all, n, q_seed, tuning, qsols);
+}
+
+unsigned int franka_ik_swivel_nearest(const SwivelPlan& plan,
+                                      const double theta,
+                                      const array<double, 7>& q_seed,
+                                      array<array<double, 7>, 8>& qsols) {
+  if (!finite_seed(q_seed)) return reject_input(qsols);
+  array<array<double, 7>, 16> all;
+  const unsigned int n = swivel_ik_planned(plan, theta, all);
+  const SolverTuning tuning =
+      plan.impl() ? plan.impl()->context.tuning : SolverTuning{};
+  return swivel_keep_nearest(all, n, q_seed, tuning, qsols);
 }
 
 // ============================================================================

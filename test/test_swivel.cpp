@@ -16,7 +16,12 @@
 //    that the swivel is ill-conditioned;
 //  - the swivel is continuous through the old pole;
 //  - the Jacobian variant returns the same rows and their Jacobians;
-//  - a SwivelPlan solves exactly as the direct call does.
+//  - a SwivelPlan solves exactly as the direct call does;
+//  - the 16-row overloads return every arm, so the source configuration is
+//    missed only where the swivel is ill-conditioned, and the 8-row arms
+//    are among them;
+//  - franka_ik_swivel_nearest() returns the arms nearest its seed, nearest
+//    first.
 
 #include <cmath>
 #include <cstdlib>
@@ -30,7 +35,9 @@ namespace {
 
 using Q = std::array<double, 7>;
 using Rows = std::array<Q, 8>;
+using Rows16 = std::array<Q, 16>;
 using Js = std::array<std::array<std::array<double, 6>, 7>, 8>;
+using Js16 = std::array<std::array<std::array<double, 6>, 7>, 16>;
 
 int failures = 0;
 void require(const bool ok, const char* what) {
@@ -61,32 +68,49 @@ bool same(const double a, const double b) {
   return a == b || (std::isnan(a) && std::isnan(b));
 }
 
-bool same_rows(const Rows& a, const Rows& b) {
-  for (int i = 0; i < 8; ++i)
+template <size_t N>
+bool same_rows(const std::array<Q, N>& a, const std::array<Q, N>& b) {
+  for (size_t i = 0; i < N; ++i)
     for (int j = 0; j < 7; ++j)
       if (!same(a[i][j], b[i][j])) return false;
   return true;
 }
 
-bool same_Js(const Js& a, const Js& b) {
-  for (int i = 0; i < 8; ++i)
+template <size_t N>
+bool same_Js(const std::array<std::array<std::array<double, 6>, 7>, N>& a,
+             const std::array<std::array<std::array<double, 6>, 7>, N>& b) {
+  for (size_t i = 0; i < N; ++i)
     for (int j = 0; j < 7; ++j)
       for (int k = 0; k < 6; ++k)
         if (!same(a[i][j][k], b[i][j][k])) return false;
   return true;
 }
 
-bool all_nan(const Rows& rows) {
+template <size_t N>
+bool all_nan(const std::array<Q, N>& rows) {
   for (const Q& row : rows)
     for (double v : row)
       if (!std::isnan(v)) return false;
   return true;
 }
 
+bool same_q(const Q& a, const Q& b) {
+  for (int j = 0; j < 7; ++j)
+    if (!same(a[j], b[j])) return false;
+  return true;
+}
+
+double distance2(const Q& a, const Q& b) {
+  double d = 0;
+  for (int j = 0; j < 7; ++j) d += (a[j] - b[j]) * (a[j] - b[j]);
+  return std::isnan(d) ? INFINITY : d;
+}
+
 // Checks every row of one solve; true if `source` is among them.
-bool check_rows(const Pose& p, const double theta, const Rows& rows,
+template <size_t N>
+bool check_rows(const Pose& p, const double theta, const std::array<Q, N>& rows,
                 const unsigned n, const Q& source) {
-  require(n % 2 == 0 && n <= 8, "odd or excess row count");
+  require(n % 2 == 0 && n <= N, "odd or excess row count");
   bool recovered = false;
   for (unsigned i = 0; i < n; ++i) {
     const Q& q = rows[i];
@@ -125,7 +149,7 @@ int main() {
   // direct one bit for bit, Jacobians included.
   for (const bool elbow_down : {false, true}) {
     const int trials = 1000;
-    int recovered = 0, missed_with_room = 0;
+    int recovered = 0, missed_with_room = 0, recovered16 = 0;
     for (int t = 0; t < trials; ++t) {
       Q q;
       for (int j = 0; j < 7; ++j)
@@ -155,6 +179,67 @@ int main() {
       }
       require(ok, "Jacobian variant disagrees with the joint solver");
 
+      // Every arm: the 8-row arms among them.
+      Rows16 all;
+      const unsigned n16 = franka_ik_swivel(p.r, p.R, theta, all);
+      recovered16 += check_rows(p, theta, all, n16, q);
+      require(n16 >= n, "16-row solve returned fewer rows");
+      for (unsigned i = 0; i < n; ++i) {
+        bool among = false;
+        for (unsigned k = 0; k < n16 && !among; ++k)
+          among = same_q(rows[i], all[k]);
+        require(among, "8-row arm missing from the 16-row solve");
+      }
+      Js16 J16;
+      Rows16 J_all;
+      const unsigned nJ16 = franka_J_ik_swivel(p.r, p.R, theta, J16, J_all,
+                                               Output::JointsAndJacobian);
+      ok = nJ16 == n16 && same_rows(J_all, all);
+      for (unsigned i = 0; ok && i < nJ16; ++i) {
+        if (!finite(all[i])) continue;
+        const auto expected = J_from_q(all[i]);
+        for (int j = 0; j < 7; ++j)
+          for (int k = 0; k < 6; ++k)
+            ok = ok && std::fabs(J16[i][j][k] - expected[j][k]) <= 1e-12;
+      }
+      require(ok, "16-row Jacobian variant disagrees with the joint solver");
+
+      // Nearest a seed: the source itself, then a seed a little off it.
+      for (const double offset : {0.0, 0.02}) {
+        Q seed = q;
+        for (int j = 0; j < 7; ++j) seed[j] += offset * (j % 2 ? 1 : -1);
+        Rows nearest;
+        const unsigned nn =
+            franka_ik_swivel_nearest(p.r, p.R, theta, seed, nearest);
+        require(nn == std::min(n16, 8u), "nearest kept the wrong count");
+        double previous = 0;
+        for (unsigned a = 0; a < nn / 2; ++a) {
+          const double d = std::min(distance2(nearest[2 * a], seed),
+                                    distance2(nearest[2 * a + 1], seed));
+          require(d >= previous, "nearest arms out of order");
+          previous = d;
+          bool among = false;
+          for (unsigned k = 0; k + 1 < n16 && !among; k += 2)
+            among = same_q(nearest[2 * a], all[k]) &&
+                    same_q(nearest[2 * a + 1], all[k + 1]);
+          require(among, "nearest arm not from the 16-row solve");
+        }
+        // No arm left out is nearer than one kept.
+        for (unsigned k = 0; k < n16 && nn == 8; ++k) {
+          bool kept = false;
+          for (unsigned i = 0; i < nn && !kept; ++i)
+            kept = same_q(all[k], nearest[i]);
+          if (!kept)
+            require(distance2(all[k], seed) >= previous,
+                    "nearest left out a nearer arm");
+        }
+        // Seeded with the source, its arm comes first.
+        if (offset == 0.0 && check_rows(p, theta, all, n16, q))
+          require(distance2(nearest[0], q) <= 1e-12 ||
+                      distance2(nearest[1], q) <= 1e-12,
+                  "nearest to the source is not the source");
+      }
+
       const SwivelPlan plan = franka_plan_swivel(p.r, p.R);
       const SwivelPlan copy = plan;
       for (const double th : {theta, theta + 0.3, -2.0}) {
@@ -174,11 +259,34 @@ int main() {
         require(nJp == nJd && same_rows(J_rows_planned, J_rows_direct) &&
                     same_Js(J_planned, J_direct),
                 "planned Jacobian solve differs from the direct one");
+        Rows16 all_direct, all_planned;
+        require(franka_ik_swivel(p.r, p.R, th, all_direct) ==
+                        franka_ik_swivel(plan, th, all_planned) &&
+                    same_rows(all_direct, all_planned),
+                "planned 16-row solve differs from the direct one");
+        Js16 J16_direct, J16_planned;
+        Rows16 J16_rows_direct, J16_rows_planned;
+        require(franka_J_ik_swivel(p.r, p.R, th, J16_direct, J16_rows_direct,
+                                   Output::JointsAndJacobian, Frame::Flange) ==
+                        franka_J_ik_swivel(
+                            plan, th, J16_planned, J16_rows_planned,
+                            Output::JointsAndJacobian, Frame::Flange) &&
+                    same_rows(J16_rows_direct, J16_rows_planned) &&
+                    same_Js(J16_direct, J16_planned),
+                "planned 16-row Jacobian solve differs from the direct one");
+        Rows near_direct, near_planned;
+        require(franka_ik_swivel_nearest(p.r, p.R, th, q, near_direct) ==
+                        franka_ik_swivel_nearest(plan, th, q, near_planned) &&
+                    same_rows(near_direct, near_planned),
+                "planned nearest solve differs from the direct one");
       }
     }
     std::cout << (elbow_down ? "elbow-down" : "uniform") << ": recovered "
               << recovered << "/" << trials << " (" << missed_with_room
-              << " missed with rows to spare)\n";
+              << " missed with rows to spare), " << recovered16
+              << " with 16 rows\n";
+    require(recovered16 >= 0.998 * trials,
+            "too few configurations recovered with 16 rows");
     require(recovered >= 0.98 * trials, "too few configurations recovered");
     require(missed_with_room <= 0.002 * trials,
             "configurations missed with rows to spare");
@@ -257,6 +365,27 @@ int main() {
                     0 &&
                 all_nan(rows),
             "reflected rotation returned rows");
+    Rows16 all;
+    Js16 J16;
+    require(franka_ik_swivel(p.r, p.R, nan, all) == 0 && all_nan(all),
+            "NaN theta returned 16 rows");
+    require(franka_ik_swivel(SwivelPlan(), 0.0, all) == 0 && all_nan(all),
+            "default plan returned 16 rows");
+    require(franka_J_ik_swivel(p.r, p.R, franka_swivel(q), J16, all,
+                               Output::JointsAndJacobian, Frame::Link3) == 0 &&
+                all_nan(all),
+            "unsupported Jacobian frame returned 16 rows");
+    Q bad_seed = q;
+    bad_seed[2] = nan;
+    require(franka_ik_swivel_nearest(p.r, p.R, franka_swivel(q), bad_seed,
+                                     rows) == 0 &&
+                all_nan(rows),
+            "NaN seed returned rows");
+    require(franka_ik_swivel_nearest(plan, nan, q, rows) == 0 && all_nan(rows),
+            "NaN theta returned nearest rows");
+    require(franka_ik_swivel_nearest(p.r, reflected, 0.0, q, rows) == 0 &&
+                all_nan(rows),
+            "reflected rotation returned nearest rows");
     SolverTuning bad;
     bad.n_points = 1;
     require(franka_ik_swivel(franka_plan_swivel(p.r, p.R, bad), 0.0, rows) ==
