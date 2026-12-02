@@ -506,6 +506,13 @@ static inline array<double, 3> shoulder_axis_from_s3(
   return {-s3[1] * inverse, s3[0] * inverse, 0.0};
 }
 
+// The joint-2 axis for a given q1: the home axis y rotated about z by q1.
+// The shoulder fallback uses it so q_from_axes recovers q1 = q1_sing on the
+// primary branch.
+static inline array<double, 3> shoulder_axis_from_q1(const double q1) {
+  return {-sin(q1), cos(q1), 0.0};
+}
+
 static double signed_angle(const array<double, 3>& v1,
                            const array<double, 3>& v2,
                            const array<double, 3>& s) {
@@ -1122,7 +1129,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
       s2 = shoulder_axis_from_s3(s3, tmp);
     } else {
-      s2 = {sin(q1_sing), cos(q1_sing), 0};
+      s2 = shoulder_axis_from_q1(q1_sing);
     }
     sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
     sol2 = q_from_flipped_shoulder(sol1);
@@ -1257,7 +1264,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
       else
-        s2 = {sin(q1_sing), cos(q1_sing), 0};
+        s2 = shoulder_axis_from_q1(q1_sing);
       sol1 = q_from_axes_with_q4(s2, s3, s4, s5, s6,
                                  array<double, 3>{ROE[2], ROE[5], ROE[8]}, q4);
       sol2 = q_from_flipped_shoulder(sol1);
@@ -1362,7 +1369,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
       else
-        s2 = {sin(q1_sing), cos(q1_sing), 0};
+        s2 = shoulder_axis_from_q1(q1_sing);
       sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
       sol2 = q_from_flipped_shoulder(sol1);
       qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
@@ -1537,7 +1544,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
       s2 = shoulder_axis_from_s3(s3, tmp);
     else
-      s2 = {sin(q1_sing), cos(q1_sing), 0};
+      s2 = shoulder_axis_from_q1(q1_sing);
     sol1 = q_from_axes_with_q6(s2, s3, s4, s5s[i], s6, q6);
     sol2 = q_from_flipped_shoulder(sol1);
     qsols[2 * assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
@@ -2307,7 +2314,7 @@ static bool assemble_q5_arm(const Q5Root& root, const array<double, 3>& i_E_O,
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = shoulder_axis_from_s3(s3, tmp);
   else
-    s2 = {sin(q1_sing), cos(q1_sing), 0};
+    s2 = shoulder_axis_from_q1(q1_sing);
   return true;
 }
 
@@ -3582,7 +3589,7 @@ static void franka_ik_q7_one_sol(const double q7, const array<double, 3>& i_E_O,
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = shoulder_axis_from_s3(s3, tmp);
   else
-    s2 = {sin(q1_sing), cos(q1_sing), 0};
+    s2 = shoulder_axis_from_q1(q1_sing);
   sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
   sol2 = q_from_flipped_shoulder(sol1);
   qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
@@ -3846,7 +3853,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL) {
       s2 = shoulder_axis_from_s3(s3, tmp);
     } else {
-      s2 = {sin(q1_sing), cos(q1_sing), 0};
+      s2 = shoulder_axis_from_q1(q1_sing);
     }
     save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, i, Jacobian_ee);
     if (joint_angles) {
@@ -3997,7 +4004,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
       else
-        s2 = {sin(q1_sing), cos(q1_sing), 0};
+        s2 = shoulder_axis_from_q1(q1_sing);
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
       if (joint_angles) {
         sol1 = q_from_axes_with_q4(s2, s3, s4, s5, s6, s7, q4);
@@ -4114,7 +4121,7 @@ static unsigned int franka_J_ik_q6_parallel(
       if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
         s2 = shoulder_axis_from_s3(s3, tmp);
       else
-        s2 = {sin(q1_sing), cos(q1_sing), 0};
+        s2 = shoulder_axis_from_q1(q1_sing);
       save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
       if (joint_angles) {
         sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
@@ -4285,7 +4292,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
       s2 = shoulder_axis_from_s3(s3, tmp);
     else
-      s2 = {sin(q1_sing), cos(q1_sing), 0};
+      s2 = shoulder_axis_from_q1(q1_sing);
     save_J_sol(s2, s3, s4, s5s[i], s6, s7, r4, r6, r, Jsols, assembled_sols,
                Jacobian_ee);
     if (joint_angles) {
@@ -4463,7 +4470,7 @@ static void franka_J_ik_q7_one_sol(
   if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
     s2 = shoulder_axis_from_s3(s3, tmp);
   else
-    s2 = {sin(q1_sing), cos(q1_sing), 0};
+    s2 = shoulder_axis_from_q1(q1_sing);
   save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, ind, Jacobian_ee);
   if (joint_angles) {
     sol1 = q_from_axes(s2, s3, s4, s5, s6, k_E_O);
