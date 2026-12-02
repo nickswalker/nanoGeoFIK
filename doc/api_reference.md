@@ -272,7 +272,7 @@ unsigned int franka_J_ik_swivel(
 
 // And the 16-row forms of both, and franka_ik_swivel_nearest(plan, ...).
 ```
-Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a fifth of a direct call (2.7 µs against 14.5 µs on a Ryzen AI 9 HX 370 laptop with GCC; planning costs about one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
+Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a quarter of a direct call (2.5 µs against 9.3 µs on the [benchmark machine](comparison.md); planning costs 7.1 µs, a little less than one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
 
 * The rows are identical, bit for bit, to `franka_ik_swivel(r, ROE, theta, qsols, tuning)` (and likewise for the 16-row, Jacobian and nearest variants).
 * The plan keeps `tuning` (limits, `q1_sing`, sweep resolution) for every solve from it.
@@ -476,7 +476,7 @@ The swivel angle $\theta \in [-\pi, \pi]$ defines the rotation of the elbow circ
 * `q` joint angles in radians ($[q_1, q_2, \dots, q_7]$).
 * **Returns**: swivel angle $\theta \in [-\pi, \pi]$ in radians.
 * Forms an exact roundtrip pair with [`franka_ik_swivel`](#franka_ik_swivel) and [`franka_J_ik_swivel`](#franka_j_ik_swivel): passing a valid solution `qsols[i]` back into `franka_swivel` reproduces the input $\theta$ to numerical precision.
-* **Cost**: ~118 ns (one forward kinematics pass to extract elbow axis $\mathbf{s}_4$ and wrist position $\mathbf{r}_7$; see [benchmark setup](comparison.md)).
+* **Cost**: ~65 ns (one forward kinematics pass to extract elbow axis $\mathbf{s}_4$ and wrist position $\mathbf{r}_7$; see [benchmark setup](comparison.md)).
 
 ---
 

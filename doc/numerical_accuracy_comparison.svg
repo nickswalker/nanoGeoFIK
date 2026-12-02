@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="1050" viewBox="0 0 960 1050" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="990" viewBox="0 0 960 990" role="img" aria-labelledby="title description">
   <title id="title">Numerical accuracy comparison</title>
-  <desc id="description">Three-panel logarithmic box-and-whisker plot comparing end-effector position residual, end-effector orientation residual, and best-match joint error for nanoGeoFIK and four alternative inverse-kinematics solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges; lower is better.</desc>
+  <desc id="description">Three-panel logarithmic box-and-whisker plot comparing end-effector position residual, end-effector orientation residual, and best-match joint error for nanoGeoFIK and four alternative inverse-kinematics solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges (measured in log space on logarithmic axes). Lower is better.</desc>
   <style>
     text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #253044; }
     .background { fill: #ffffff; }
@@ -10,7 +10,6 @@
     .panel-title { font-size: 18px; font-weight: 700; }
     .label { font-size: 16px; font-weight: 600; }
     .value { font-size: 14px; font-variant-numeric: tabular-nums; fill: #2e3c55; }
-    .bar-value { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; fill: #ffffff; }
     .tick { font-size: 13px; fill: #5d687a; }
     .grid { stroke: #d8dee8; stroke-width: 1; }
     .axis { stroke: #8995a7; stroke-width: 1.25; }
@@ -33,189 +32,176 @@
       .whisker-primary { stroke: #9ecbff; }
       .median { stroke: #e6edf3; }
       .median-primary { stroke: #f0f6fc; }
-      .bar-value { fill: #0d1117; }
       .value { fill: #c5dcf4; }
     }
   </style>
 
-  <rect width="960" height="1050" class="background"/>
+  <rect width="960" height="990" class="background"/>
   <text x="42" y="42" class="title">Numerical accuracy comparison</text>
   <text x="42" y="67" class="subtitle">Lower is better · logarithmic axes · boxes = Q1–Q3 · center line = median · whiskers = 1.5 IQR</text>
 
   <text x="42" y="96" class="panel-title">End-effector position residual (m)</text>
-  <line x1="265" y1="110" x2="265" y2="330" class="grid"/>
-  <line x1="443.6" y1="110" x2="443.6" y2="330" class="grid"/>
-  <line x1="622.1" y1="110" x2="622.1" y2="330" class="grid"/>
-  <line x1="800.7" y1="110" x2="800.7" y2="330" class="grid"/>
-  <line x1="890" y1="110" x2="890" y2="330" class="grid"/>
-
+  <line x1="265.0" y1="110" x2="265.0" y2="316" class="grid"/>
+  <line x1="354.3" y1="110" x2="354.3" y2="316" class="grid"/>
+  <line x1="443.6" y1="110" x2="443.6" y2="316" class="grid"/>
+  <line x1="532.9" y1="110" x2="532.9" y2="316" class="grid"/>
+  <line x1="622.1" y1="110" x2="622.1" y2="316" class="grid"/>
+  <line x1="711.4" y1="110" x2="711.4" y2="316" class="grid"/>
+  <line x1="800.7" y1="110" x2="800.7" y2="316" class="grid"/>
+  <line x1="890.0" y1="110" x2="890.0" y2="316" class="grid"/>
   <text x="42" y="137" class="label">nanoGeoFIK</text>
-  <line x1="331.5" y1="128" x2="402.0" y2="128" class="whisker-primary"/>
-  <line x1="331.5" y1="120" x2="331.5" y2="136" class="whisker-primary"/>
-  <line x1="402.0" y1="120" x2="402.0" y2="136" class="whisker-primary"/>
-  <rect x="331.5" y="112" width="56.5" height="32" rx="3" class="box-primary"/>
-  <line x1="374.6" y1="112" x2="374.6" y2="144" class="median-primary"/>
-  <text x="235" y="137" text-anchor="end" class="value">1.67e−13</text>
-
+  <line x1="322.8" y1="128" x2="428.3" y2="128" class="whisker-primary"/>
+  <line x1="322.8" y1="120" x2="322.8" y2="136" class="whisker-primary"/>
+  <line x1="428.3" y1="120" x2="428.3" y2="136" class="whisker-primary"/>
+  <rect x="362.7" y="112" width="26.9" height="32" rx="3" class="box-primary"/>
+  <line x1="376.6" y1="112" x2="376.6" y2="144" class="median-primary"/>
+  <text x="235" y="137" text-anchor="end" class="value">1.78e−16</text>
   <text x="42" y="177" class="label">PandaPy IK</text>
-  <line x1="696.1" y1="168" x2="782.2" y2="168" class="whisker"/>
+  <line x1="696.1" y1="168" x2="822.2" y2="168" class="whisker"/>
   <line x1="696.1" y1="160" x2="696.1" y2="176" class="whisker"/>
-  <line x1="782.2" y1="160" x2="782.2" y2="176" class="whisker"/>
-  <rect x="709.7" y="152" width="45.0" height="32" rx="3" class="box"/>
+  <line x1="822.2" y1="160" x2="822.2" y2="176" class="whisker"/>
+  <rect x="709.7" y="152" width="45.1" height="32" rx="3" class="box"/>
   <line x1="714.8" y1="152" x2="714.8" y2="184" class="median"/>
-  <text x="235" y="177" text-anchor="end" class="value">1.09e−9</text>
-
+  <text x="235" y="177" text-anchor="end" class="value">1.09e−12</text>
   <text x="42" y="217" class="label">FrankIK</text>
-  <line x1="696.1" y1="208" x2="777.7" y2="208" class="whisker"/>
+  <line x1="696.1" y1="208" x2="813.2" y2="208" class="whisker"/>
   <line x1="696.1" y1="200" x2="696.1" y2="216" class="whisker"/>
-  <line x1="777.7" y1="200" x2="777.7" y2="216" class="whisker"/>
+  <line x1="813.2" y1="200" x2="813.2" y2="216" class="whisker"/>
   <rect x="709.6" y="192" width="41.5" height="32" rx="3" class="box"/>
   <line x1="714.6" y1="192" x2="714.6" y2="224" class="median"/>
-  <text x="235" y="217" text-anchor="end" class="value">1.09e−9</text>
-
+  <text x="235" y="217" text-anchor="end" class="value">1.09e−12</text>
   <text x="42" y="257" class="label">GeoFIK</text>
-  <line x1="331.5" y1="248" x2="403.2" y2="248" class="whisker"/>
-  <line x1="331.5" y1="240" x2="331.5" y2="256" class="whisker"/>
-  <line x1="403.2" y1="240" x2="403.2" y2="256" class="whisker"/>
-  <rect x="331.5" y="232" width="50.1" height="32" rx="3" class="box"/>
-  <line x1="367.0" y1="232" x2="367.0" y2="264" class="median"/>
-  <text x="235" y="257" text-anchor="end" class="value">1.36e−13</text>
-
+  <line x1="318.0" y1="248" x2="417.0" y2="248" class="whisker"/>
+  <line x1="318.0" y1="240" x2="318.0" y2="256" class="whisker"/>
+  <line x1="417.0" y1="240" x2="417.0" y2="256" class="whisker"/>
+  <rect x="358.3" y="232" width="26.9" height="32" rx="3" class="box"/>
+  <line x1="369.9" y1="232" x2="369.9" y2="264" class="median"/>
+  <text x="235" y="257" text-anchor="end" class="value">1.49e−16</text>
   <text x="42" y="297" class="label">SSIK (unseeded)</text>
-  <line x1="272.5" y1="288" x2="444.3" y2="288" class="whisker"/>
-  <line x1="272.5" y1="280" x2="272.5" y2="296" class="whisker"/>
-  <line x1="444.3" y1="280" x2="444.3" y2="296" class="whisker"/>
-  <rect x="386.4" y="272" width="33.7" height="32" rx="3" class="box"/>
-  <line x1="403.6" y1="272" x2="403.6" y2="304" class="median"/>
-  <text x="235" y="297" text-anchor="end" class="value">3.56e−13</text>
-
-  <line x1="265" y1="330" x2="890" y2="330" class="axis"/>
-  <line x1="265" y1="330" x2="265" y2="336" class="axis"/>
-  <line x1="443.6" y1="330" x2="443.6" y2="336" class="axis"/>
-  <line x1="622.1" y1="330" x2="622.1" y2="336" class="axis"/>
-  <line x1="800.7" y1="330" x2="800.7" y2="336" class="axis"/>
-  <line x1="890" y1="330" x2="890" y2="336" class="axis"/>
-  <text x="265" y="356" text-anchor="middle" class="tick">1e−14</text>
-  <text x="443.6" y="356" text-anchor="middle" class="tick">1e−12</text>
-  <text x="622.1" y="356" text-anchor="middle" class="tick">1e−10</text>
-  <text x="800.7" y="356" text-anchor="middle" class="tick">1e−8</text>
-  <text x="890" y="356" text-anchor="middle" class="tick">1e−7</text>
-
-  <text x="42" y="406" class="panel-title">End-effector orientation residual (rad; nonzero residuals)</text>
-  <line x1="265" y1="420" x2="265" y2="650" class="grid"/>
-  <line x1="354.3" y1="420" x2="354.3" y2="650" class="grid"/>
-  <line x1="443.6" y1="420" x2="443.6" y2="650" class="grid"/>
-  <line x1="532.9" y1="420" x2="532.9" y2="650" class="grid"/>
-  <line x1="622.1" y1="420" x2="622.1" y2="650" class="grid"/>
-  <line x1="711.4" y1="420" x2="711.4" y2="650" class="grid"/>
-  <line x1="800.7" y1="420" x2="800.7" y2="650" class="grid"/>
-  <line x1="890" y1="420" x2="890" y2="650" class="grid"/>
-
-  <text x="42" y="447" class="label">nanoGeoFIK</text>
-  <line x1="361.6" y1="438" x2="361.6" y2="438" class="whisker-primary"/>
-  <line x1="361.6" y1="430" x2="361.6" y2="446" class="whisker-primary"/>
-  <rect x="360.1" y="422" width="3.0" height="32" rx="2" class="box-primary"/>
-  <line x1="361.6" y1="422" x2="361.6" y2="454" class="median-primary"/>
-  <text x="235" y="447" text-anchor="end" class="value">1.21e−6</text>
-  <text x="42" y="487" class="label">PandaPy IK</text>
-  <line x1="361.6" y1="478" x2="878.0" y2="478" class="whisker"/>
-  <line x1="361.6" y1="470" x2="361.6" y2="486" class="whisker"/>
-  <line x1="878.0" y1="470" x2="878.0" y2="486" class="whisker"/>
-  <rect x="360.1" y="462" width="3.0" height="32" rx="2" class="box"/>
-  <line x1="361.6" y1="462" x2="361.6" y2="494" class="median"/>
-  <text x="235" y="487" text-anchor="end" class="value">1.21e−6</text>
-  <text x="42" y="527" class="label">FrankIK</text>
-  <line x1="361.6" y1="518" x2="361.6" y2="518" class="whisker"/>
-  <line x1="361.6" y1="510" x2="361.6" y2="526" class="whisker"/>
-  <rect x="360.1" y="502" width="3.0" height="32" rx="2" class="box"/>
-  <text x="235" y="527" text-anchor="end" class="value">1.21e−6</text>
-  <line x1="361.6" y1="502" x2="361.6" y2="534" class="median"/>
-  <text x="42" y="567" class="label">GeoFIK</text>
-  <line x1="361.6" y1="558" x2="361.6" y2="558" class="whisker"/>
-  <line x1="361.6" y1="550" x2="361.6" y2="566" class="whisker"/>
-  <rect x="360.1" y="542" width="3.0" height="32" rx="2" class="box"/>
-  <line x1="361.6" y1="542" x2="361.6" y2="574" class="median"/>
-  <text x="235" y="567" text-anchor="end" class="value">1.21e−6</text>
-  <text x="42" y="607" class="label">SSIK (unseeded)</text>
-  <line x1="361.6" y1="598" x2="361.6" y2="598" class="whisker"/>
-  <line x1="361.6" y1="590" x2="361.6" y2="606" class="whisker"/>
-  <rect x="360.1" y="582" width="3.0" height="32" rx="2" class="box"/>
-  <line x1="361.6" y1="582" x2="361.6" y2="614" class="median"/>
-  <text x="235" y="607" text-anchor="end" class="value">1.21e−6</text>
-  <line x1="265" y1="650" x2="890" y2="650" class="axis"/>
-  <line x1="265" y1="650" x2="265" y2="656" class="axis"/>
-  <line x1="354.3" y1="650" x2="354.3" y2="656" class="axis"/>
-  <line x1="443.6" y1="650" x2="443.6" y2="656" class="axis"/>
-  <line x1="532.9" y1="650" x2="532.9" y2="656" class="axis"/>
-  <line x1="622.1" y1="650" x2="622.1" y2="656" class="axis"/>
-  <line x1="711.4" y1="650" x2="711.4" y2="656" class="axis"/>
-  <line x1="800.7" y1="650" x2="800.7" y2="656" class="axis"/>
-  <line x1="890" y1="650" x2="890" y2="656" class="axis"/>
-  <text x="265" y="676" text-anchor="middle" class="tick">1e−7</text>
-  <text x="354.3" y="676" text-anchor="middle" class="tick">1e−6</text>
-  <text x="443.6" y="676" text-anchor="middle" class="tick">1e−5</text>
-  <text x="532.9" y="676" text-anchor="middle" class="tick">1e−4</text>
-  <text x="622.1" y="676" text-anchor="middle" class="tick">1e−3</text>
-  <text x="711.4" y="676" text-anchor="middle" class="tick">1e−2</text>
-  <text x="800.7" y="676" text-anchor="middle" class="tick">1e−1</text>
-  <text x="890" y="676" text-anchor="middle" class="tick">1</text>
-
-  <text x="42" y="726" class="panel-title">Best-match joint error (rad)</text>
-  <line x1="265" y1="740" x2="265" y2="970" class="grid"/>
-  <line x1="438.6" y1="740" x2="438.6" y2="970" class="grid"/>
-  <line x1="577.5" y1="740" x2="577.5" y2="970" class="grid"/>
-  <line x1="716.4" y1="740" x2="716.4" y2="970" class="grid"/>
-  <line x1="855.3" y1="740" x2="855.3" y2="970" class="grid"/>
-  <line x1="890" y1="740" x2="890" y2="970" class="grid"/>
-
-  <text x="42" y="767" class="label">nanoGeoFIK</text>
-  <line x1="280.4" y1="758" x2="377.8" y2="758" class="whisker-primary"/>
-  <line x1="280.4" y1="750" x2="280.4" y2="766" class="whisker-primary"/>
-  <line x1="377.8" y1="750" x2="377.8" y2="766" class="whisker-primary"/>
-  <rect x="330.6" y="742" width="34.3" height="32" rx="3" class="box-primary"/>
-  <line x1="342.0" y1="742" x2="342.0" y2="774" class="median-primary"/>
-  <text x="235" y="767" text-anchor="end" class="value">1.65e−15</text>
-  <text x="42" y="807" class="label">PandaPy IK</text>
-  <line x1="454.4" y1="798" x2="513.1" y2="798" class="whisker"/>
-  <line x1="454.4" y1="790" x2="454.4" y2="806" class="whisker"/>
-  <line x1="513.1" y1="790" x2="513.1" y2="806" class="whisker"/>
-  <rect x="460.0" y="782" width="40.0" height="32" rx="3" class="box"/>
-  <line x1="470.0" y1="782" x2="470.0" y2="814" class="median"/>
-  <text x="235" y="807" text-anchor="end" class="value">8.02e−12</text>
-  <text x="42" y="847" class="label">FrankIK</text>
-  <line x1="454.4" y1="838" x2="511.8" y2="838" class="whisker"/>
-  <line x1="454.4" y1="830" x2="454.4" y2="846" class="whisker"/>
-  <line x1="511.8" y1="830" x2="511.8" y2="846" class="whisker"/>
-  <rect x="460.0" y="822" width="38.8" height="32" rx="3" class="box"/>
-  <line x1="470.0" y1="822" x2="470.0" y2="854" class="median"/>
-  <text x="235" y="847" text-anchor="end" class="value">8.01e−12</text>
-  <text x="42" y="887" class="label">GeoFIK</text>
-  <line x1="387.6" y1="878" x2="442.5" y2="878" class="whisker"/>
-  <line x1="387.6" y1="870" x2="387.6" y2="886" class="whisker"/>
-  <line x1="442.5" y1="870" x2="442.5" y2="886" class="whisker"/>
-  <rect x="403.4" y="862" width="27.0" height="32" rx="3" class="box"/>
-  <line x1="414.9" y1="862" x2="414.9" y2="894" class="median"/>
-  <text x="235" y="887" text-anchor="end" class="value">2.08e−13</text>
-  <text x="42" y="927" class="label">SSIK (unseeded)</text>
-  <line x1="713.8" y1="918" x2="858.4" y2="918" class="whisker"/>
-  <line x1="713.8" y1="910" x2="713.8" y2="926" class="whisker"/>
-  <line x1="858.4" y1="910" x2="858.4" y2="926" class="whisker"/>
-  <rect x="819.9" y="902" width="26.4" height="32" rx="3" class="box"/>
-  <line x1="833.3" y1="902" x2="833.3" y2="934" class="median"/>
-  <text x="235" y="927" text-anchor="end" class="value">0.233</text>
-  <line x1="265" y1="970" x2="890" y2="970" class="axis"/>
-  <line x1="265" y1="970" x2="265" y2="976" class="axis"/>
-  <line x1="438.6" y1="970" x2="438.6" y2="976" class="axis"/>
-  <line x1="577.5" y1="970" x2="577.5" y2="976" class="axis"/>
-  <line x1="716.4" y1="970" x2="716.4" y2="976" class="axis"/>
-  <line x1="855.3" y1="970" x2="855.3" y2="976" class="axis"/>
-  <line x1="890" y1="970" x2="890" y2="976" class="axis"/>
-  <text x="265" y="996" text-anchor="middle" class="tick">1e−17</text>
-  <text x="438.6" y="996" text-anchor="middle" class="tick">1e−12</text>
-  <text x="577.5" y="996" text-anchor="middle" class="tick">1e−8</text>
-  <text x="716.4" y="996" text-anchor="middle" class="tick">1e−4</text>
-  <text x="855.3" y="996" text-anchor="middle" class="tick">1</text>
-  <text x="890" y="996" text-anchor="middle" class="tick">10</text>
-
-  <text x="42" y="1042" class="note">Exact-zero residuals are excluded from the logarithmic panels; outliers beyond the whiskers are omitted.</text>
+  <line x1="337.9" y1="288" x2="472.2" y2="288" class="whisker"/>
+  <line x1="337.9" y1="280" x2="337.9" y2="296" class="whisker"/>
+  <line x1="472.2" y1="280" x2="472.2" y2="296" class="whisker"/>
+  <rect x="387.8" y="272" width="33.8" height="32" rx="3" class="box"/>
+  <line x1="404.5" y1="272" x2="404.5" y2="304" class="median"/>
+  <text x="235" y="297" text-anchor="end" class="value">3.65e−16</text>
+  <line x1="265.0" y1="316" x2="890.0" y2="316" class="axis"/>
+  <line x1="265.0" y1="316" x2="265.0" y2="322" class="axis"/>
+  <text x="265.0" y="342" text-anchor="middle" class="tick">1e−17</text>
+  <line x1="354.3" y1="316" x2="354.3" y2="322" class="axis"/>
+  <text x="354.3" y="342" text-anchor="middle" class="tick">1e−16</text>
+  <line x1="443.6" y1="316" x2="443.6" y2="322" class="axis"/>
+  <text x="443.6" y="342" text-anchor="middle" class="tick">1e−15</text>
+  <line x1="532.9" y1="316" x2="532.9" y2="322" class="axis"/>
+  <text x="532.9" y="342" text-anchor="middle" class="tick">1e−14</text>
+  <line x1="622.1" y1="316" x2="622.1" y2="322" class="axis"/>
+  <text x="622.1" y="342" text-anchor="middle" class="tick">1e−13</text>
+  <line x1="711.4" y1="316" x2="711.4" y2="322" class="axis"/>
+  <text x="711.4" y="342" text-anchor="middle" class="tick">1e−12</text>
+  <line x1="800.7" y1="316" x2="800.7" y2="322" class="axis"/>
+  <text x="800.7" y="342" text-anchor="middle" class="tick">1e−11</text>
+  <line x1="890.0" y1="316" x2="890.0" y2="322" class="axis"/>
+  <text x="890.0" y="342" text-anchor="middle" class="tick">1e−10</text>
+  <text x="42" y="392" class="panel-title">End-effector orientation residual (rad; nonzero residuals)</text>
+  <line x1="265.0" y1="406" x2="265.0" y2="612" class="grid"/>
+  <line x1="577.5" y1="406" x2="577.5" y2="612" class="grid"/>
+  <line x1="890.0" y1="406" x2="890.0" y2="612" class="grid"/>
+  <text x="42" y="433" class="label">nanoGeoFIK</text>
+  <line x1="678.7" y1="424" x2="772.7" y2="424" class="whisker-primary"/>
+  <line x1="678.7" y1="416" x2="678.7" y2="432" class="whisker-primary"/>
+  <line x1="772.7" y1="416" x2="772.7" y2="432" class="whisker-primary"/>
+  <rect x="678.7" y="408" width="47.0" height="32" rx="3" class="box-primary"/>
+  <line x1="678.7" y1="408" x2="678.7" y2="440" class="median-primary"/>
+  <text x="235" y="433" text-anchor="end" class="value">2.11e−8</text>
+  <text x="42" y="473" class="label">PandaPy IK</text>
+  <line x1="678.7" y1="464" x2="772.7" y2="464" class="whisker"/>
+  <line x1="678.7" y1="456" x2="678.7" y2="472" class="whisker"/>
+  <line x1="772.7" y1="456" x2="772.7" y2="472" class="whisker"/>
+  <rect x="678.7" y="448" width="47.0" height="32" rx="3" class="box"/>
+  <line x1="678.7" y1="448" x2="678.7" y2="480" class="median"/>
+  <text x="235" y="473" text-anchor="end" class="value">2.11e−8</text>
+  <text x="42" y="513" class="label">FrankIK</text>
+  <line x1="725.7" y1="504" x2="678.7" y2="504" class="whisker"/>
+  <line x1="725.7" y1="496" x2="725.7" y2="512" class="whisker"/>
+  <line x1="678.7" y1="496" x2="678.7" y2="512" class="whisker"/>
+  <rect x="677.2" y="488" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="488" x2="678.7" y2="520" class="median"/>
+  <text x="235" y="513" text-anchor="end" class="value">2.11e−8</text>
+  <text x="42" y="553" class="label">GeoFIK</text>
+  <line x1="725.7" y1="544" x2="678.7" y2="544" class="whisker"/>
+  <line x1="725.7" y1="536" x2="725.7" y2="552" class="whisker"/>
+  <line x1="678.7" y1="536" x2="678.7" y2="552" class="whisker"/>
+  <rect x="677.2" y="528" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="528" x2="678.7" y2="560" class="median"/>
+  <text x="235" y="553" text-anchor="end" class="value">2.11e−8</text>
+  <text x="42" y="593" class="label">SSIK (unseeded)</text>
+  <line x1="725.7" y1="584" x2="678.7" y2="584" class="whisker"/>
+  <line x1="725.7" y1="576" x2="725.7" y2="592" class="whisker"/>
+  <line x1="678.7" y1="576" x2="678.7" y2="592" class="whisker"/>
+  <rect x="677.2" y="568" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="568" x2="678.7" y2="600" class="median"/>
+  <text x="235" y="593" text-anchor="end" class="value">2.11e−8</text>
+  <line x1="265.0" y1="612" x2="890.0" y2="612" class="axis"/>
+  <line x1="265.0" y1="612" x2="265.0" y2="618" class="axis"/>
+  <text x="265.0" y="638" text-anchor="middle" class="tick">1e−9</text>
+  <line x1="577.5" y1="612" x2="577.5" y2="618" class="axis"/>
+  <text x="577.5" y="638" text-anchor="middle" class="tick">1e−8</text>
+  <line x1="890.0" y1="612" x2="890.0" y2="618" class="axis"/>
+  <text x="890.0" y="638" text-anchor="middle" class="tick">1e−7</text>
+  <text x="42" y="688" class="panel-title">Best-match joint error (rad)</text>
+  <line x1="265.0" y1="702" x2="265.0" y2="908" class="grid"/>
+  <line x1="390.0" y1="702" x2="390.0" y2="908" class="grid"/>
+  <line x1="515.0" y1="702" x2="515.0" y2="908" class="grid"/>
+  <line x1="640.0" y1="702" x2="640.0" y2="908" class="grid"/>
+  <line x1="765.0" y1="702" x2="765.0" y2="908" class="grid"/>
+  <line x1="890.0" y1="702" x2="890.0" y2="908" class="grid"/>
+  <text x="42" y="729" class="label">nanoGeoFIK</text>
+  <line x1="350.8" y1="720" x2="464.5" y2="720" class="whisker-primary"/>
+  <line x1="350.8" y1="712" x2="350.8" y2="728" class="whisker-primary"/>
+  <line x1="464.5" y1="712" x2="464.5" y2="728" class="whisker-primary"/>
+  <rect x="387.0" y="704" width="31.1" height="32" rx="3" class="box-primary"/>
+  <line x1="397.2" y1="704" x2="397.2" y2="736" class="median-primary"/>
+  <text x="235" y="729" text-anchor="end" class="value">1.70e−15</text>
+  <text x="42" y="769" class="label">PandaPy IK</text>
+  <line x1="498.0" y1="760" x2="591.8" y2="760" class="whisker"/>
+  <line x1="498.0" y1="752" x2="498.0" y2="768" class="whisker"/>
+  <line x1="591.8" y1="752" x2="591.8" y2="768" class="whisker"/>
+  <rect x="503.0" y="744" width="36.0" height="32" rx="3" class="box"/>
+  <line x1="512.0" y1="744" x2="512.0" y2="776" class="median"/>
+  <text x="235" y="769" text-anchor="end" class="value">8.03e−12</text>
+  <text x="42" y="809" class="label">FrankIK</text>
+  <line x1="498.0" y1="800" x2="589.8" y2="800" class="whisker"/>
+  <line x1="498.0" y1="792" x2="498.0" y2="808" class="whisker"/>
+  <line x1="589.8" y1="792" x2="589.8" y2="808" class="whisker"/>
+  <rect x="503.0" y="784" width="34.9" height="32" rx="3" class="box"/>
+  <line x1="512.0" y1="784" x2="512.0" y2="816" class="median"/>
+  <text x="235" y="809" text-anchor="end" class="value">8.00e−12</text>
+  <text x="42" y="849" class="label">GeoFIK</text>
+  <line x1="437.9" y1="840" x2="512.5" y2="840" class="whisker"/>
+  <line x1="437.9" y1="832" x2="437.9" y2="848" class="whisker"/>
+  <line x1="512.5" y1="832" x2="512.5" y2="848" class="whisker"/>
+  <rect x="452.0" y="824" width="24.2" height="32" rx="3" class="box"/>
+  <line x1="462.5" y1="824" x2="462.5" y2="856" class="median"/>
+  <text x="235" y="849" text-anchor="end" class="value">2.09e−13</text>
+  <text x="42" y="889" class="label">SSIK (unseeded)</text>
+  <line x1="791.6" y1="880" x2="886.1" y2="880" class="whisker"/>
+  <line x1="791.6" y1="872" x2="791.6" y2="888" class="whisker"/>
+  <line x1="886.1" y1="872" x2="886.1" y2="888" class="whisker"/>
+  <rect x="826.9" y="864" width="23.8" height="32" rx="3" class="box"/>
+  <line x1="839.0" y1="864" x2="839.0" y2="896" class="median"/>
+  <text x="235" y="889" text-anchor="end" class="value">2.33e−1</text>
+  <line x1="265.0" y1="908" x2="890.0" y2="908" class="axis"/>
+  <line x1="265.0" y1="908" x2="265.0" y2="914" class="axis"/>
+  <text x="265.0" y="934" text-anchor="middle" class="tick">1e−19</text>
+  <line x1="390.0" y1="908" x2="390.0" y2="914" class="axis"/>
+  <text x="390.0" y="934" text-anchor="middle" class="tick">1e−15</text>
+  <line x1="515.0" y1="908" x2="515.0" y2="914" class="axis"/>
+  <text x="515.0" y="934" text-anchor="middle" class="tick">1e−11</text>
+  <line x1="640.0" y1="908" x2="640.0" y2="914" class="axis"/>
+  <text x="640.0" y="934" text-anchor="middle" class="tick">1e−7</text>
+  <line x1="765.0" y1="908" x2="765.0" y2="914" class="axis"/>
+  <text x="765.0" y="934" text-anchor="middle" class="tick">1e−3</text>
+  <line x1="890.0" y1="908" x2="890.0" y2="914" class="axis"/>
+  <text x="890.0" y="934" text-anchor="middle" class="tick">1e1</text>
+  <text x="42" y="954" class="note">Exact-zero residuals are excluded from the logarithmic panels; outliers beyond the whiskers are omitted.</text>
+  <text x="42" y="972" class="note">Orientation residuals come from acos of the rotation trace, whose resolution near zero is about 2e−8 rad, so every solver sits at that floor.</text>
 </svg>
