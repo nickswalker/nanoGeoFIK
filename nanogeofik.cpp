@@ -347,15 +347,16 @@ static NANOGEOFIK_NOINLINE double nanogeofik_swivel_atan2(const double y,
 }
 
 static inline const JointLimits& resolve_limits(const SolverTuning& tuning) {
-  if (tuning.custom_limits != nullptr) {
-    return *tuning.custom_limits;
-  }
+  // custom_limits applies only under LimitPreset::Custom, so a tuning object
+  // reused with another preset cannot carry stale limits into the solve.
   switch (tuning.limit_preset) {
     case LimitPreset::Panda:
       return kPandaJointLimits;
     case LimitPreset::FR3:
       return kFr3JointLimits;
     case LimitPreset::Custom:
+      return tuning.custom_limits != nullptr ? *tuning.custom_limits
+                                             : kPandaJointLimits;
     case LimitPreset::None:
       return kPandaJointLimits;
   }
@@ -637,12 +638,6 @@ static inline void check_limits(array<double, 7>& q,
   }
 
   const bool check_bounds = tuning.check_joint_limits;
-  if (tuning.custom_limits != nullptr) {
-    check_limits_impl<N, LimitPreset::Custom>(q, tuning.custom_limits,
-                                              check_bounds);
-    return;
-  }
-
   switch (tuning.limit_preset) {
     case LimitPreset::Panda:
       check_limits_impl<N, LimitPreset::Panda>(q, nullptr, check_bounds);
@@ -651,7 +646,8 @@ static inline void check_limits(array<double, 7>& q,
       check_limits_impl<N, LimitPreset::FR3>(q, nullptr, check_bounds);
       break;
     case LimitPreset::Custom:
-      check_limits_impl<N, LimitPreset::Custom>(q, nullptr, check_bounds);
+      check_limits_impl<N, LimitPreset::Custom>(q, tuning.custom_limits,
+                                                check_bounds);
       break;
     case LimitPreset::None:
       break;

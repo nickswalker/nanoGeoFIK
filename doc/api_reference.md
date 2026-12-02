@@ -387,7 +387,7 @@ enum class LimitPreset : uint8_t {
 | :--- | :--- | :--- |
 | `LimitPreset::Panda` | Franka Panda / FER | Built-in Panda limits with compile-time-optimized checks (default) |
 | `LimitPreset::FR3` | Franka Research 3 | Built-in FR3 limits with compile-time-optimized checks |
-| `LimitPreset::Custom` | User-defined | Uses the per-call `custom_limits` pointer; a null pointer falls back to Panda |
+| `LimitPreset::Custom` | User-defined | Uses the per-call `custom_limits` pointer; a null pointer falls back to Panda. Other presets ignore `custom_limits` |
 | `LimitPreset::None` | Unconstrained output | Skips per-solution joint-limit normalization and rejection |
 
 The built-in position limits are:
