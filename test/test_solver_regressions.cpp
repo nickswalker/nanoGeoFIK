@@ -13,12 +13,24 @@
 // 6. Near the joint-5 cone fold (q5 near +-pi/2) arms were missed: the
 //    swivel turns back at the cone's edge, and is computed there only to
 //    about 1e-13 over the distance to the edge.
+// 7. At a type-2 singularity the locked-joint search missed an extremum
+//    straddling the end of its turn of q7 samples, so whether a reachable
+//    lock was found depended on tuning.q7_sing.
+// 8. At a straight elbow the q7 solver's elbow-down test compared l with
+//    b1 + b2 exactly, and scalar and batch solves could return 8 rows and 4
+//    for one pose, depending on the instruction set.
+// 9. A NaN from a degenerate construction passed the trig-domain clamps, and
+//    rows of NaN were counted as solutions with limits off.
+// 10. A custom joint-7 interval near 1e30 reached the fast sincos through the
+//    swivel and q5 searches, which converted an out-of-range double to an
+//    integer (UB).  Custom limits beyond 1e9 rad are now rejected.
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <vector>
 
 #include "nanogeofik.h"
 
@@ -224,6 +236,107 @@ void cone_fold() {
     require(recovered(q), "arm near the cone fold returned");
 }
 
+bool finite(const Q& q) {
+  for (const double v : q)
+    if (!std::isfinite(v)) return false;
+  return true;
+}
+
+void type2_seam() {
+  // Axis 7 through the shoulder.  The arm with this q4 is reachable whatever
+  // q7_sing, the q7 at which the search starts its turn.
+  const std::array<double, 3> r = {5e-6, 0.0, 0.333 + 0.2104 + 0.6};
+  const std::array<double, 9> R = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  const double q4 = -1.6083471763103465;
+  SolverTuning raw;
+  raw.limit_preset = LimitPreset::None;
+  for (const double q7_sing :
+       {-2.35119449019, -2.34119449019, -1.85119449019, 0.0, 1.5}) {
+    raw.q7_sing = q7_sing;
+    std::array<Q, 8> rows;
+    const unsigned n = franka_ik_q4(r, R, q4, rows, raw);
+    bool ok = n > 0;
+    for (unsigned i = 0; i < n; ++i)
+      ok = ok && finite(rows[i]) && rows[i][3] == q4 &&
+           pose_error(rows[i], {r, R}) < 1e-9;
+    require(ok, "type-2 lock reached whatever q7_sing");
+  }
+}
+
+void straight_elbow() {
+  // q4 with shoulder, elbow and wrist in line: the two elbows are one arm.
+  const double q4 = -std::atan(0.0825 / 0.316) - std::atan(0.0825 / 0.384);
+  std::uint64_t state = 12345;
+  auto uniform = [&state] {
+    state = state * 6364136223846793005u + 1442695040888963407u;
+    return static_cast<double>(state >> 11) * 0x1p-53;
+  };
+  const JointLimits& L = kPandaJointLimits;
+  constexpr int N = 200;
+  std::vector<std::array<double, 3>> r(N);
+  std::vector<std::array<double, 9>> R(N);
+  std::vector<double> q7(N);
+  for (int i = 0; i < N; ++i) {
+    Q q;
+    for (int j = 0; j < 7; ++j)
+      q[j] = L.lower[j] + (L.upper[j] - L.lower[j]) * uniform();
+    q[3] = q4;
+    const Pose p = pose_of(q);
+    r[i] = p.r;
+    R[i] = p.R;
+    q7[i] = q[6];
+  }
+  std::vector<std::array<Q, 8>> batch(N);
+  std::vector<unsigned> counts(N);
+  franka_ik_q7_batch(N, r.data(), R.data(), q7.data(), batch.data(),
+                     counts.data());
+  bool same = true, one_elbow = true;
+  for (int i = 0; i < N; ++i) {
+    std::array<Q, 8> rows;
+    const unsigned n = franka_ik_q7(r[i], R[i], q7[i], rows);
+    same = same && n == counts[i];
+    one_elbow = one_elbow && n <= 4;
+  }
+  require(same, "scalar and batch q7 counts agree at a straight elbow");
+  require(one_elbow, "one elbow at a straight elbow");
+}
+
+void no_nan_rows_without_limits() {
+  // Joint 6's cone collapses: nothing assembles at this q7.
+  const std::array<double, 3> r = {0.2104, 0.088, 0.633};
+  const std::array<double, 9> R = {0, 0, 1, 1, 0, 0, 0, 1, 0};
+  SolverTuning raw;
+  raw.limit_preset = LimitPreset::None;
+  std::array<Q, 8> rows;
+  bool ok = true;
+  for (const double q7 : {M_PI / 4, 0.0, 1.0}) {
+    const unsigned n = franka_ik_q7(r, R, q7, rows, raw);
+    for (unsigned i = 0; i < n; ++i) ok = ok && finite(rows[i]);
+  }
+  require(ok, "rows with limits off are finite");
+}
+
+void huge_custom_limits() {
+  const Q q = {0.2, -0.4, 0.3, -1.9, 0.6, 1.2, 0.8};
+  const Pose p = pose_of(q);
+  JointLimits limits = kPandaJointLimits;
+  limits.lower[6] = 1e30;
+  limits.upper[6] = std::nextafter(1e30, INFINITY);
+  SolverTuning tuning;
+  tuning.limit_preset = LimitPreset::Custom;
+  tuning.custom_limits = &limits;
+  std::array<Q, 8> rows;
+  const unsigned n_swivel =
+      franka_ik_swivel(p.r, p.R, franka_swivel(q), rows, tuning);
+  const unsigned n_q5 = franka_ik_q5(p.r, p.R, q[4], rows, tuning);
+  require(n_swivel == 0 && n_q5 == 0, "custom limits near 1e30 rejected");
+  // Within the bound, wide limits still solve.
+  limits.lower[6] = -1e3;
+  limits.upper[6] = 1e3;
+  require(franka_ik_q5(p.r, p.R, q[4], rows, tuning) > 0,
+          "wide custom limits still solve");
+}
+
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -241,6 +354,10 @@ int main() {
   q6_out_of_reach();
   q7_at_stops();
   cone_fold();
+  type2_seam();
+  straight_elbow();
+  no_nan_rows_without_limits();
+  huge_custom_limits();
   if (failures) {
     std::cerr << failures << " failures\n";
     return EXIT_FAILURE;

@@ -52,10 +52,11 @@ void compare(const char* what, size_t i, const Rows& got, unsigned n_got,
       }
       if (std::isnan(a)) continue;
       // Near the shoulder singularity only q1 + q3 is well determined;
-      // each alone carries round-off amplified by 1 / |sin q2|.
+      // each alone carries round-off amplified by 1 / |sin q2|.  Without
+      // FMA (x86-64-v2) batch and scalar round differently by a few 1e-14.
       const double tol =
           (j == 0 || j == 2)
-              ? kJointTol + 1e-14 / std::fabs(std::sin(want[row][1]))
+              ? kJointTol + 1e-13 / std::fabs(std::sin(want[row][1]))
               : kJointTol;
       const double gap = angle_gap(a, b);
       worst = std::max(worst, gap / tol * kJointTol);

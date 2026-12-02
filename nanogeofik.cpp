@@ -58,6 +58,12 @@ constexpr double b1 = 0.3265918706887849;
 constexpr double inv_b1 = 1.0 / b1;
 // b2 = sqrt(d5*d5 + a5*a5)
 constexpr double b2 = 0.39276233271534583;
+// Top of the elbow-down window for the q7 solvers.  At a straight elbow
+// l = b1 + b2 to within a few ulps, which way depends on the instruction set
+// (FMA or not), and the two elbows are one arm there: within this margin
+// (about 3e-7 rad of q4 from straight) only elbow-up is generated, so scalar
+// and batch solves agree.
+constexpr double Q7_ELBOW_WINDOW_TOP = b1 + b2 - 1e-14;
 // beta1 = arctan(a4/d3)
 constexpr double beta1 = 0.25537561488738186;
 // Exact trigonometric values implied by beta1 = atan(a4 / d3).
@@ -94,6 +100,8 @@ constexpr double WRIST_PARALLEL_TOL = 1e-5;
 constexpr double TRIG_DOMAIN_TOL = 1e-8;
 
 static bool clamp_trig_roundoff(double& value) {
+  // NaN (from a degenerate construction) is out of the domain too.
+  if (!(fabs(value) <= 1.0 + TRIG_DOMAIN_TOL)) return false;
   if (value > 1.0) {
     if (value - 1.0 > TRIG_DOMAIN_TOL) return false;
     value = 1.0;
@@ -290,6 +298,8 @@ constexpr double kC6 = -1.13596475577881948265e-11;
 
 // Valid for any |x| where k = rint(x*2/pi) stays small enough that k*kPio2Hi
 // is exact, which covers every angle the solvers feed it by a wide margin.
+// Callers keep |x| below about 1e9 (see MAX_REDUNDANCY_PARAMETER): beyond
+// 2^63 the quadrant cast is undefined.
 static inline void sincos(const double x, double& sin_out, double& cos_out) {
   const double kf = std::rint(x * kTwoOverPi);
   const double r = (x - kf * kPio2Hi) - kf * kPio2Lo;
@@ -435,19 +445,34 @@ static const array<double, 9>& orthonormalized_rotation(
   return repaired;
 }
 
-// Inputs no solver can use: a non-finite value, a redundancy parameter
-// beyond 1e9 rad (where the fast sincos loses accuracy, and its quadrant cast
-// overflows past ~1e19), or a rotation that is a reflection (determinant not
-// positive), which the q5 and q6 repair would otherwise turn into a rotation.
+// Inputs no solver can use: a non-finite value, a redundancy parameter or
+// custom joint limit beyond 1e9 rad (where the fast sincos loses accuracy;
+// the q5 and swivel solvers search joint 7 over its limits), or a reflection
+// (determinant not positive), which the rotation repair would otherwise turn
+// into a rotation.
 constexpr double MAX_REDUNDANCY_PARAMETER = 1e9;
 
-static bool valid_ik_input(const array<double, 3>& r,
-                           const array<double, 9>& R, const double parameter) {
+static bool valid_limits(const SolverTuning& tuning) {
+  if (tuning.limit_preset != LimitPreset::Custom ||
+      tuning.custom_limits == nullptr)
+    return true;
+  const JointLimits& limits = *tuning.custom_limits;
+  for (int j = 0; j < 7; ++j)
+    if (!(fabs(limits.lower[j]) <= MAX_REDUNDANCY_PARAMETER &&
+          fabs(limits.upper[j]) <= MAX_REDUNDANCY_PARAMETER &&
+          fabs(limits.middle[j]) <= MAX_REDUNDANCY_PARAMETER))
+      return false;
+  return true;
+}
+
+static bool valid_ik_input(const array<double, 3>& r, const array<double, 9>& R,
+                           const double parameter, const SolverTuning& tuning) {
   for (double v : r)
     if (!std::isfinite(v)) return false;
   for (double v : R)
     if (!std::isfinite(v)) return false;
   if (!(fabs(parameter) <= MAX_REDUNDANCY_PARAMETER)) return false;
+  if (!valid_limits(tuning)) return false;
   const double det = R[0] * (R[4] * R[8] - R[5] * R[7]) -
                      R[1] * (R[3] * R[8] - R[5] * R[6]) +
                      R[2] * (R[3] * R[7] - R[4] * R[6]);
@@ -1148,7 +1173,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q7,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, q7)) return reject_input(qsols);
+  if (!valid_ik_input(r, ROE, q7, tuning)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
@@ -1193,7 +1218,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   // |sa2|-normalized s4 would not close the chain.
   int n_alphs = 1;
   unsigned int n_sols = 0;
-  if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
+  if (d3 + d5 < l && l < Q7_ELBOW_WINDOW_TOP) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
     // The elbow assembly is selected from the index, not advanced at the end
@@ -1264,7 +1289,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, q4)) return reject_input(qsols);
+  if (!valid_ik_input(r, ROE, q4, tuning)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
@@ -1912,11 +1937,14 @@ static NANOGEOFIK_NOINLINE unsigned int type2_locked_rows(
     // inside one sample interval, which then shows no change of sign. At each
     // sample nearer the request than both neighbours, find the extremum by
     // successive parabolic interpolation and look for a crossing on the way.
-    for (int s = 1; s < TYPE2_SAMPLES; ++s) {
-      if (!usable(s - 1) || !usable(s)) continue;
+    // The samples go round a full turn: the last one is the first again, and
+    // the triple around it takes its right neighbour from the start.
+    for (int s = 1; s <= TYPE2_SAMPLES; ++s) {
+      const int next = s % TYPE2_SAMPLES;  // the pair (s, s + 1), wrapped
+      if (!usable(s - 1) || !usable(next)) continue;
       double x[3] = {start + (s - 1) * step, start + s * step,
                      start + (s + 1) * step};
-      double e[3] = {errors[s - 1][arm], errors[s][arm], errors[s + 1][arm]};
+      double e[3] = {errors[s - 1][arm], errors[s][arm], errors[next + 1][arm]};
       if (!(fabs(e[1]) < fabs(e[0]) && fabs(e[1]) < fabs(e[2]))) continue;
       if ((e[0] < 0.0) != (e[1] < 0.0) || (e[2] < 0.0) != (e[1] < 0.0))
         continue;  // Crossings already bracketed above.
@@ -2028,7 +2056,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q6,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE_in, q6)) return reject_input(qsols);
+  if (!valid_ik_input(r, ROE_in, q6, tuning)) return reject_input(qsols);
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
                             r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
@@ -2830,7 +2858,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q5,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE_in, q5)) return reject_input(qsols);
+  if (!valid_ik_input(r, ROE_in, q5, tuning)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // See "FUNCTIONS FOR Q5 LOCKING" above for the geometry. INPUT/OUTPUT
@@ -3060,16 +3088,15 @@ struct SwivelBatch {
 constexpr double kTrigDomainLimit = 1.0 + TRIG_DOMAIN_TOL;
 
 // Branch-free counterpart of clamp_trig_roundoff.  Written as two independent
-// selects rather than a nested conditional so it if-converts cleanly, and with
-// the comparisons oriented so that NaN passes through unclamped -- which is
-// what clamp_trig_roundoff does too, since both of its comparisons are false
-// for NaN.
+// selects rather than a nested conditional so it if-converts cleanly; NaN
+// passes through the clamp, and trig_domain_ok() rejects it, as
+// clamp_trig_roundoff does.
 static inline double trig_domain_clamp(const double value) {
   const double high = value > 1.0 ? 1.0 : value;
   return high < -1.0 ? -1.0 : high;
 }
 static inline bool trig_domain_ok(const double value) {
-  return !(fabs(value) > kTrigDomainLimit);
+  return fabs(value) <= kTrigDomainLimit;
 }
 
 // Evaluates kSwivelLanes samples of the q7 sweep, given (cos, sin) of
@@ -3403,9 +3430,9 @@ swivel_sample_triangle_avx2(const SwivelGeometry& g, const double* cos_delta,
       _mm256_storeu_pd(prefix.rO_i6 + off, rO_i6);
     }
     const __m256d abs_raw = _mm256_andnot_pd(vsign, cos_raw);
-    // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+    // NaN is out of the domain, as in trig_domain_ok().
     const int triangle_ok =
-        ~_mm256_movemask_pd(_mm256_cmp_pd(abs_raw, vlimit, _CMP_GT_OQ));
+        _mm256_movemask_pd(_mm256_cmp_pd(abs_raw, vlimit, _CMP_LE_OQ));
     const int near_tri =
         _mm256_movemask_pd(_mm256_cmp_pd(cos_actmp, vpoint9, _CMP_GT_OQ));
     for (int k = 0; k < 4; ++k) {
@@ -3593,9 +3620,9 @@ swivel_sample_assemble_avx2(const SwivelGeometry& g, const double* cos_delta,
     _mm256_storeu_pd(out.phi_cos[2 * elbow + 1] + off, phi_cos1);
     _mm256_storeu_pd(out.phi_sin[2 * elbow + 1] + off, phi_sin1);
     const __m256d abs_sin_raw = _mm256_andnot_pd(vsign, sin_raw);
-    // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
+    // NaN is out of the domain, as in trig_domain_ok().
     const int cone_ok =
-        ~_mm256_movemask_pd(_mm256_cmp_pd(abs_sin_raw, vlimit, _CMP_GT_OQ));
+        _mm256_movemask_pd(_mm256_cmp_pd(abs_sin_raw, vlimit, _CMP_LE_OQ));
     const __m256d sr2 = _mm256_mul_pd(sin_raw, sin_raw);
     const int recoverable =
         _mm256_movemask_pd(_mm256_cmp_pd(sr2, _mm256_set1_pd(kSwivelRecoverableSin2), _CMP_LT_OQ));
@@ -3659,9 +3686,8 @@ __attribute__((target("avx512f"))) static bool swivel_sample_triangle_avx512(
   _mm512_storeu_pd(prefix.cos_actmp, cos_actmp);
   _mm512_storeu_pd(prefix.rO_i6, rO_i6);
   const __m512d abs_raw = _mm512_andnot_pd(vsign, cos_raw);
-  // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
-  const __mmask8 triangle_ok =
-      __mmask8(~_mm512_cmp_pd_mask(abs_raw, vlimit, _CMP_GT_OQ));
+  // NaN is out of the domain, as in trig_domain_ok().
+  const __mmask8 triangle_ok = _mm512_cmp_pd_mask(abs_raw, vlimit, _CMP_LE_OQ);
   const __mmask8 near_tri = _mm512_cmp_pd_mask(cos_actmp, vpoint9, _CMP_GT_OQ);
   bool any_live = false;
   for (int k = 0; k < kSwivelLanes; ++k) {
@@ -3830,9 +3856,8 @@ swivel_sample_assemble_avx512(const SwivelGeometry& g, const double* cos_delta,
   _mm512_storeu_pd(out.phi_cos[2 * elbow + 1], phi_cos1);
   _mm512_storeu_pd(out.phi_sin[2 * elbow + 1], phi_sin1);
   const __m512d abs_sin_raw = _mm512_andnot_pd(vsign, sin_raw);
-  // NaN counts as in-domain, matching trig_domain_ok's !(x > limit).
-  const __mmask8 cone_ok =
-      __mmask8(~_mm512_cmp_pd_mask(abs_sin_raw, vlimit, _CMP_GT_OQ));
+  // NaN is out of the domain, as in trig_domain_ok().
+  const __mmask8 cone_ok = _mm512_cmp_pd_mask(abs_sin_raw, vlimit, _CMP_LE_OQ);
   const __m512d sr2 = _mm512_mul_pd(sin_raw, sin_raw);
   const __mmask8 recoverable =
       _mm512_cmp_pd_mask(sr2, _mm512_set1_pd(kSwivelRecoverableSin2), _CMP_LT_OQ);
@@ -5440,7 +5465,7 @@ static unsigned int swivel_ik(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
                               array<array<double, 7>, N>& qsols,
                               const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, theta)) return reject_input(qsols);
+  if (!valid_ik_input(r, ROE, theta, tuning)) return reject_input(qsols);
   if (!swivel_tuning_ok(tuning)) {
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
@@ -5510,7 +5535,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, q7)) return reject_input(Jsols, qsols);
+  if (!valid_ik_input(r, ROE, q7, tuning)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -5549,7 +5574,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   double sa2, ca2;
   int n_alphs = 1;
   unsigned int n_sols = 0;
-  if (d3 + d5 < l && l < b1 + b2) n_alphs = 2;
+  if (d3 + d5 < l && l < Q7_ELBOW_WINDOW_TOP) n_alphs = 2;
   double v[3];
   for (int i = 0; i < n_alphs; i++) {
     // The elbow assembly is selected from the index; see franka_ik_q7().
@@ -5621,7 +5646,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, q4)) return reject_input(Jsols, qsols);
+  if (!valid_ik_input(r, ROE, q4, tuning)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -5775,7 +5800,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE_in, q6)) return reject_input(Jsols, qsols);
+  if (!valid_ik_input(r, ROE_in, q6, tuning)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -5964,7 +5989,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE_in, q5)) return reject_input(Jsols, qsols);
+  if (!valid_ik_input(r, ROE_in, q5, tuning)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -6076,7 +6101,7 @@ static unsigned int swivel_J_ik(const array<double, 3>& r,
                                 array<array<double, 7>, N>& qsols,
                                 const Output output, const Frame Jacobian_ee,
                                 const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, theta)) return reject_input(Jsols, qsols);
+  if (!valid_ik_input(r, ROE, theta, tuning)) return reject_input(Jsols, qsols);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
   array<array<double, 7>, N> rows;
@@ -6135,7 +6160,7 @@ SwivelPlan franka_plan_swivel(const array<double, 3>& r,
   } else {
     kept.custom_limits = nullptr;
   }
-  if (!valid_ik_input(r, ROE, 0.0)) {
+  if (!valid_ik_input(r, ROE, 0.0, tuning)) {
     NANOGEOFIK_LOG("ERROR: invalid input");
   } else if (swivel_tuning_ok(kept)) {
     // Sampled into the thread's buffer, then copied at its final size: one
@@ -6561,7 +6586,7 @@ struct Q7Lanes {
     const V l = vsqrt_abs(dot(r6, r6));
     const V cos_raw = (splat(b1 * b1) - l * l - splat(b2 * b2)) /
                       (splat(-2.0) * l * splat(b2));
-    const M triangle_ok = ~(vabs(cos_raw) > splat(kTrigDomainLimit));
+    const M triangle_ok = vabs(cos_raw) <= splat(kTrigDomainLimit);
     const V cos_actmp =
         select(cos_raw > splat(1.0), splat(1.0),
                select(cos_raw < splat(-1.0), splat(-1.0), cos_raw));
@@ -6587,8 +6612,8 @@ struct Q7Lanes {
     V q[4][6];
     V flipped[4][3];
     // The elbow-down assembly only inside d3+d5 < l < b1+b2; see
-    // franka_ik_q7().
-    const M window = (splat(d3 + d5) < l) & (l < splat(b1 + b2));
+    // franka_ik_q7() and Q7_ELBOW_WINDOW_TOP.
+    const M window = (splat(d3 + d5) < l) & (l < splat(Q7_ELBOW_WINDOW_TOP));
     const unsigned live = lane_bits(triangle_ok & ~scalar);
     M elbow_ok[2] = {~splat_bits(0), window};
     const int n_elbows = (lane_bits(window) & live) ? 2 : 1;
@@ -6599,7 +6624,7 @@ struct Q7Lanes {
       const V ca2 =
           splat(cos_beta2) * cos_actmp - splat(sin_beta2) * branch_sin;
       const V sin_raw = -rz * ca2 / (ry * sa2);
-      elbow_ok[elbow] &= ~(vabs(sin_raw) > splat(kTrigDomainLimit));
+      elbow_ok[elbow] &= vabs(sin_raw) <= splat(kTrigDomainLimit);
       const V sin_gamma =
           select(sin_raw > splat(1.0), splat(1.0),
                  select(sin_raw < splat(-1.0), splat(-1.0), sin_raw));
@@ -6722,7 +6747,7 @@ NANOGEOFIK_LANES_INLINE void q7_batch_lanes(
       const size_t i = base + (k < count ? k : 0);
       L::load_pose(poses, k, r[i], ROE[i]);
       // q7 itself is checked in the kernel's range test.
-      if (!valid_ik_input(r[i], ROE[i], 0.0)) scalar_lanes |= 1u << k;
+      if (!valid_ik_input(r[i], ROE[i], 0.0, tuning)) scalar_lanes |= 1u << k;
     }
     L::solve_chunk(poses, q7 + base, count, scalar_lanes, r + base, ROE + base,
                    1, qsols + base, counts + base, tuning);
@@ -6834,7 +6859,7 @@ void franka_ik_q7_sweep(const array<double, 3>& r, const array<double, 9>& ROE,
                         const size_t n, const double* q7,
                         array<array<double, 7>, 8>* qsols, unsigned int* counts,
                         const SolverTuning& tuning) {
-  if (!valid_ik_input(r, ROE, 0.0)) {
+  if (!valid_ik_input(r, ROE, 0.0, tuning)) {
     for (size_t i = 0; i < n; ++i) counts[i] = reject_input(qsols[i]);
     return;
   }

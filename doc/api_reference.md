@@ -66,7 +66,9 @@ enum class Frame : uint8_t {
 
 All IK functions return the number of solutions found as an `unsigned int` (from 0 to 8). Up to 8 solutions for joint angles are stored in an array `qsols` passed by reference by the caller (`std::array<std::array<double, 7>, 8>&`). 
 
-Every solver returns 0 solutions, with all outputs `NAN`, for an input it cannot use: a non-finite position, rotation entry or redundancy parameter, a redundancy parameter beyond $10^9$ rad, or a rotation matrix with a non-positive determinant (a reflection).
+Every solver returns 0 solutions, with all outputs `NAN`, for an input it cannot use: a non-finite position, rotation entry or redundancy parameter, a redundancy parameter beyond $10^9$ rad, custom joint limits (`LimitPreset::Custom`) beyond $10^9$ rad, or a rotation matrix with a non-positive determinant (a reflection).
+
+The q5, q6, q7 and swivel solvers generate the elbow-down assembly only where it has $q_4 < 0$, the only side the Panda and FR3 joint limits allow; with custom limits or none, elbow-down arms with $q_4 > 0$ are returned only by `franka_ik_q4`.
 
 If a branch solution does not exist / cannot be kinematically assembled, `NAN` (`std::numeric_limits<double>::quiet_NaN()`) is assigned to all 7 entries of that row. If a solution is geometrically valid but has individual joint angles outside the joint limits, `NAN` is assigned to those specific out-of-limit joint angles.
 
@@ -152,6 +154,8 @@ unsigned int franka_ik_q7(const std::array<double, 3>& r,
                           const SolverTuning& tuning = {});
 ```
 Solves the IK with $q_7$ as the free redundancy parameter, generating candidate joint angle solutions.
+* At a straight elbow ($q_4 \approx -0.46$, within about $3 \times 10^{-7}$ rad) the two elbow assemblies are one arm, and only elbow-up is returned, on every instruction set.
+* At $q_5 = \pm\pi/2$ the two joint-5 cone branches meet, and their rows can agree to about $10^{-8}$ rad: the same arm twice.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q7` joint angle of joint 7 (radians). 
@@ -566,6 +570,11 @@ franka_ik_swivel(r, ROE, theta, qsols, swivel_tuning);
 Each solver uses the subset that applies to it: `q1_sing` everywhere,
 `q7_sing` for q4/q5/q6, `n_points`/`n_fine_search` for swivel, and the limit
 settings for every solver.
+
+At a shoulder (type-1) singularity, $|\sin q_2| \le 10^{-8}$, only $q_1 + q_3$
+is determined; every solver sets $q_1$ to `q1_sing`. Rows there reproduce the
+pose to about $10^{-8}$ (m or rad), not to round-off, and the swivel solvers'
+rows reproduce $\theta$ to about the same.
 
 At a type-2 singularity (axis 7 passing within 1e-5 m of the shoulder),
 $q_4$, $q_5$ and $q_6$ change by at most a few $10^{-4}$ rad along the
