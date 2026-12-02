@@ -429,6 +429,38 @@ static const array<double, 9>& orthonormalized_rotation(
   return repaired;
 }
 
+// Inputs no solver can use: a non-finite value, a redundancy parameter
+// beyond 1e9 rad (where the fast sincos loses accuracy, and its quadrant cast
+// overflows past ~1e19), or a rotation that is a reflection (determinant not
+// positive), which the q5 and q6 repair would otherwise turn into a rotation.
+constexpr double MAX_REDUNDANCY_PARAMETER = 1e9;
+
+static bool valid_ik_input(const array<double, 3>& r,
+                           const array<double, 9>& R, const double parameter) {
+  for (double v : r)
+    if (!std::isfinite(v)) return false;
+  for (double v : R)
+    if (!std::isfinite(v)) return false;
+  if (!(fabs(parameter) <= MAX_REDUNDANCY_PARAMETER)) return false;
+  const double det = R[0] * (R[4] * R[8] - R[5] * R[7]) -
+                     R[1] * (R[3] * R[8] - R[5] * R[6]) +
+                     R[2] * (R[3] * R[7] - R[4] * R[6]);
+  return det > 0.0;
+}
+
+static unsigned int reject_input(array<array<double, 7>, 8>& qsols) {
+  NANOGEOFIK_LOG("ERROR: invalid input");
+  for (auto& row : qsols) fill(row.begin(), row.end(), NAN);
+  return 0;
+}
+
+static unsigned int reject_input(array<array<array<double, 6>, 7>, 8>& Jsols,
+                                 array<array<double, 7>, 8>& qsols) {
+  for (auto& J : Jsols)
+    for (auto& row : J) fill(row.begin(), row.end(), NAN);
+  return reject_input(qsols);
+}
+
 // The franka_J_ik_* solvers assemble Jacobians for these frames only.
 static bool supported_jacobian_frame(const Frame frame) {
   return frame == Frame::EndEffector || frame == Frame::Flange ||
@@ -1054,6 +1086,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q7,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, q7)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
@@ -1163,6 +1196,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, q4)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
@@ -1690,6 +1724,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q6,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE_in, q6)) return reject_input(qsols);
   const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
@@ -2494,6 +2529,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q5,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE_in, q5)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
@@ -3841,6 +3877,7 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
                               const array<double, 9>& ROE, const double theta,
                               array<array<double, 7>, 8>& qsols,
                               const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, theta)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;
@@ -3938,6 +3975,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, q7)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -4048,6 +4086,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, q4)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -4202,6 +4241,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE_in, q6)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -4393,6 +4433,7 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             array<array<double, 7>, 8>& qsols,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE_in, q5)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
@@ -4592,6 +4633,7 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 array<array<double, 7>, 8>& qsols,
                                 const Output output, const Frame Jacobian_ee,
                                 const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, theta)) return reject_input(Jsols, qsols);
   const bool joint_angles = (output == Output::JointsAndJacobian);
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
