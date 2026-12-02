@@ -69,10 +69,10 @@ int main() {
   }
   std::cout << "hard configurations: source arms recovered\n";
 
-  // 2. Type-2 singularity (axis 7 through S): q5 stops being a free
-  // variable; the solver must delegate to the q7 solver with the emergency
-  // value instead of returning garbage. Pose from the paper, Sec. 8
-  // (shoulder-on-S7 case).
+  // 2. Type-2 singularity (axis 7 through S): q5 barely changes along the
+  // self-motion, so the solver searches it (from q7_sing) for the requested
+  // q5 instead of returning garbage. Pose from the paper, Sec. 8
+  // (shoulder-on-S7 case); test_type2_tuning.cpp covers the rest.
   {
     const std::array<double, 9> roe = {0.0746454, -0.1964604,  0.9776662,
                                        0.281646,  -0.93633263, -0.2096583,
@@ -82,22 +82,22 @@ int main() {
     std::array<std::array<double, 7>, 8> qsols;
     const unsigned int count =
         franka_ik_q5(r, roe, 0.0, qsols, SolverTuning{PI / 2, q7_emergency});
-    require(count > 0, "type-2 singularity delegation returned nothing");
+    require(count > 0, "type-2 singularity returned nothing");
     for (unsigned int i = 0; i < count; ++i) {
       bool finite = true;
       for (int j = 0; j < 7; ++j) finite &= std::isfinite(qsols[i][j]);
       if (!finite) continue;
-      // Delegated solutions carry the emergency q7.
-      require(wrap_diff(qsols[i][6], q7_emergency) < kJointTol,
-              "type-2 delegation ignored the emergency q7");
+      // The rows hold the requested q5.
+      require(wrap_diff(qsols[i][4], 0.0) < kJointTol,
+              "type-2 singularity ignored the locked q5");
       const Eigen::Matrix4d achieved = franka_fk(qsols[i]);
       const double dp[3] = {achieved(0, 3) - r[0], achieved(1, 3) - r[1],
                             achieved(2, 3) - r[2]};
       const double pos_err =
           std::sqrt(dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]);
-      require(pos_err < 1e-6, "type-2 delegation produced a wrong pose");
+      require(pos_err < 1e-6, "type-2 singularity produced a wrong pose");
     }
-    std::cout << "type-2 singularity: delegated to the q7 solver\n";
+    std::cout << "type-2 singularity: locked q5 honoured\n";
   }
 
   // 3. Unreachable pose: no delta assembles, so zero solutions must come

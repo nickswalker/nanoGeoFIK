@@ -468,7 +468,7 @@ every entry point.
 ```cpp
 struct SolverTuning {
   double q1_sing = PI / 2;         // fallback q1 at a shoulder (type-1) singularity
-  double q7_sing = 0.0;            // fallback q7 at a type-2 singularity
+  double q7_sing = 0.0;            // q7 to search from at a type-2 singularity
   unsigned int n_points = 500;     // swivel coarse sweep points
   unsigned int n_fine_search = 3;  // swivel refinement steps
 
@@ -490,6 +490,13 @@ franka_ik_swivel(r, ROE, theta, qsols, swivel_tuning);
 Each solver uses the subset that applies to it: `q1_sing` everywhere,
 `q7_sing` for q4/q5/q6, `n_points`/`n_fine_search` for swivel, and the limit
 settings for every solver.
+
+At a type-2 singularity (axis 7 passing within 1e-5 m of the shoulder),
+$q_4$, $q_5$ and $q_6$ change by at most a few $10^{-4}$ rad along the
+self-motion, so most values are out of reach and the q4/q5/q6 solvers return
+0 solutions for them. A reachable value returns, for each arm that reaches it,
+the configuration nearest `q7_sing` along the self-motion, holding the locked
+joint exactly. Such a call costs about 25 µs.
 
 The swivel solvers return 0 solutions unless `2 <= n_points <= 1000` and
 `n_fine_search <= 100`.

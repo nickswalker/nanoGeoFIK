@@ -1191,6 +1191,13 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   return 2 * n_sols;
 }
 
+// Defined with franka_ik_q6(); the q4 solver also hands over to them.
+static unsigned int type2_locked(const array<double, 3>& r,
+                                 const array<double, 9>& ROE, int locked,
+                                 double value,
+                                 array<array<double, 7>, 8>& qsols,
+                                 const SolverTuning& tuning);
+
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q4(const array<double, 3>& r,
                           const array<double, 9>& ROE, const double q4,
@@ -1198,14 +1205,13 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
                           const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE, q4)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE, q7_sing, qsols, tuning);
+    return type2_locked(r, ROE, 3, q4, qsols, tuning);
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
                               r_ES_O[2] - dE * ROE[8]};
   array<double, 3> r_O7S_E = {
@@ -1719,23 +1725,255 @@ static NANOGEOFIK_NOINLINE unsigned int q6_near_parallel(
   return n;
 }
 
+// Type-2 singularity: axis 7 passes through the shoulder (to within
+// SING_TOL), and the q4, q5 and q6 solvers lose their construction. Along the
+// self-motion q4, q5 and q6 then barely change -- by about 25x the distance
+// from the singularity, 2.5e-4 rad at the edge of the band -- so most locked
+// values are unreachable, and a reachable one is reached far along the
+// self-motion. The self-motion is parameterised by q7: sample it with the q7
+// solver, find on each arm where joint `locked` takes the requested value
+// (the crossing nearest tuning.q7_sing), refine it on q7 and polish the arm
+// onto the pose with the lock held exactly. Arms that never reach the value
+// return nothing. Raw rows: no joint limits applied. Returns the row count;
+// rows past it are NaN.
+constexpr int TYPE2_SAMPLES = 64;
+constexpr int TYPE2_REFINE_ITERATIONS = 60;
+// A crossing is refined until the locked joint is this close to the request.
+// It has to be near round-off: so close to the singularity the polish cannot
+// move along the self-motion, so whatever error is left in the lock stays
+// as a pose error it cannot remove.
+constexpr double TYPE2_MATCH_TOL = 1e-14;
+// A locked value this far from every arm at q7_sing is out of reach: 200x
+// the largest change along the self-motion seen in the band.
+constexpr double TYPE2_REACH = 0.05;
+
+static NANOGEOFIK_NOINLINE unsigned int type2_locked_rows(
+    const array<double, 3>& r, const array<double, 9>& ROE_in, const int locked,
+    const double value, array<array<double, 7>, 8>& rows,
+    const SolverTuning& tuning) {
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
+  SolverTuning unchecked = tuning;
+  unchecked.limit_preset = LimitPreset::None;
+  unchecked.custom_limits = nullptr;
+  // The arm a = 2 * elbow + cone of the q7 solver at one q7: row 2a. Its
+  // locked-joint error is NaN if the arm does not assemble there.
+  auto error_at = [&](const double q7, const int arm,
+                      array<double, 7>* q) -> double {
+    array<array<double, 7>, 8> sample;
+    const unsigned int n = franka_ik_q7(r, ROE, q7, sample, unchecked);
+    if (2 * arm >= static_cast<int>(n)) return NAN;
+    if (q) *q = sample[2 * arm];
+    return remainder(sample[2 * arm][locked] - value, TWO_PI);
+  };
+  // Every arm assembled at q7_sing and far from the request: no arm gets
+  // there (the common case), so skip the sampling.
+  {
+    array<array<double, 7>, 8> sample;
+    if (franka_ik_q7(r, ROE, tuning.q7_sing, sample, unchecked) == 8) {
+      bool far = true;
+      for (int arm = 0; arm < 4; ++arm)
+        far = far && fabs(remainder(sample[2 * arm][locked] - value, TWO_PI)) >
+                         TYPE2_REACH;
+      if (far) {
+        for (auto& row : rows) fill(row.begin(), row.end(), NAN);
+        return 0;
+      }
+    }
+  }
+  double errors[TYPE2_SAMPLES + 1][4];
+  const double step = TWO_PI / TYPE2_SAMPLES;
+  const double start = tuning.q7_sing - PI;
+  for (int s = 0; s <= TYPE2_SAMPLES; ++s) {
+    array<array<double, 7>, 8> sample;
+    const unsigned int n =
+        franka_ik_q7(r, ROE, start + s * step, sample, unchecked);
+    for (int arm = 0; arm < 4; ++arm)
+      errors[s][arm] = 2 * arm < static_cast<int>(n)
+                           ? remainder(sample[2 * arm][locked] - value, TWO_PI)
+                           : NAN;
+  }
+  unsigned int n = 0;
+  for (int arm = 0; arm < 4 && n < 8; ++arm) {
+    // The crossing nearest q7_sing.
+    double best_q7 = NAN;
+    double best_distance = INFINITY;
+    auto consider = [&](const double q7_root) {
+      const double distance = fabs(remainder(q7_root - tuning.q7_sing, TWO_PI));
+      if (distance < best_distance) {
+        best_distance = distance;
+        best_q7 = q7_root;
+      }
+    };
+    // Illinois regula falsi on a bracket whose errors differ in sign.
+    auto refine = [&](double q7_lo, double lo, double q7_hi, double hi) {
+      int side = 0;
+      double q7_root = q7_lo;
+      for (int it = 0; it < TYPE2_REFINE_ITERATIONS; ++it) {
+        q7_root = (q7_lo * hi - q7_hi * lo) / (hi - lo);
+        const double e = error_at(q7_root, arm, nullptr);
+        if (!std::isfinite(e) || fabs(e) <= TYPE2_MATCH_TOL ||
+            !(fmin(q7_lo, q7_hi) < q7_root && q7_root < fmax(q7_lo, q7_hi)))
+          break;
+        if ((e < 0.0) == (lo < 0.0)) {
+          q7_lo = q7_root;
+          lo = e;
+          if (side == -1) hi *= 0.5;
+          side = -1;
+        } else {
+          q7_hi = q7_root;
+          hi = e;
+          if (side == 1) lo *= 0.5;
+          side = 1;
+        }
+      }
+      consider(q7_root);
+    };
+    auto usable = [&](const int s) {
+      // A jump of the error by about 2 pi is the wrap, not a crossing.
+      return std::isfinite(errors[s][arm]) &&
+             std::isfinite(errors[s + 1][arm]) &&
+             fabs(errors[s + 1][arm] - errors[s][arm]) < PI;
+    };
+    for (int s = 0; s < TYPE2_SAMPLES; ++s) {
+      if (!usable(s)) continue;
+      const double lo = errors[s][arm], hi = errors[s + 1][arm];
+      const double q7_lo = start + s * step;
+      if (fabs(lo) <= TYPE2_MATCH_TOL)
+        consider(q7_lo);
+      else if ((lo < 0.0) != (hi < 0.0) && fabs(hi) > TYPE2_MATCH_TOL)
+        refine(q7_lo, lo, q7_lo + step, hi);
+    }
+    // A request near an extremum of the locked joint has both its crossings
+    // inside one sample interval, which then shows no change of sign. At each
+    // sample nearer the request than both neighbours, find the extremum by
+    // successive parabolic interpolation and look for a crossing on the way.
+    for (int s = 1; s < TYPE2_SAMPLES; ++s) {
+      if (!usable(s - 1) || !usable(s)) continue;
+      double x[3] = {start + (s - 1) * step, start + s * step,
+                     start + (s + 1) * step};
+      double e[3] = {errors[s - 1][arm], errors[s][arm], errors[s + 1][arm]};
+      if (!(fabs(e[1]) < fabs(e[0]) && fabs(e[1]) < fabs(e[2]))) continue;
+      if ((e[0] < 0.0) != (e[1] < 0.0) || (e[2] < 0.0) != (e[1] < 0.0))
+        continue;  // Crossings already bracketed above.
+      for (int it = 0; it < TYPE2_REFINE_ITERATIONS; ++it) {
+        const double d01 = (e[1] - e[0]) / (x[1] - x[0]);
+        const double d12 = (e[2] - e[1]) / (x[2] - x[1]);
+        const double curvature = (d12 - d01) / (x[2] - x[0]);
+        if (!(curvature != 0.0)) break;
+        const double vertex = 0.5 * (x[1] + x[2]) - d12 / (2.0 * curvature);
+        if (!(x[0] < vertex && vertex < x[2]) || vertex == x[1]) break;
+        const double ev = error_at(vertex, arm, nullptr);
+        if (!std::isfinite(ev)) break;
+        if (fabs(ev) <= TYPE2_MATCH_TOL) {
+          consider(vertex);
+          break;
+        }
+        if ((ev < 0.0) != (e[1] < 0.0)) {
+          // Past the request: a crossing on each side of the vertex.
+          refine(x[0], e[0], vertex, ev);
+          refine(vertex, ev, x[2], e[2]);
+          break;
+        }
+        if (!(fabs(ev) < fabs(e[1]))) break;  // At the extremum, short of it.
+        // Keep the three points around the new best.
+        if (vertex < x[1]) {
+          x[2] = x[1];
+          e[2] = e[1];
+        } else {
+          x[0] = x[1];
+          e[0] = e[1];
+        }
+        x[1] = vertex;
+        e[1] = ev;
+      }
+    }
+    if (std::isnan(best_q7)) continue;
+    array<double, 7> q;
+    if (!std::isfinite(error_at(best_q7, arm, &q))) continue;
+    q[locked] = value;
+    if (!polish_locked_arm(q, locked, r, ROE)) continue;
+    // At a shoulder singularity only q1 + q3 is determined, and the polish
+    // step moves both: restore the q1_sing convention.
+    if (fabs(sin(q[1])) <= SHOULDER_SING_TOL) {
+      q[2] += q[0] - tuning.q1_sing;
+      q[0] = tuning.q1_sing;
+    }
+    for (const int j : {0, 2, 6}) q[j] = remainder(q[j], TWO_PI);
+    bool duplicate = false;
+    for (unsigned int m = 0; m < n && !duplicate; m += 2) {
+      double difference = 0.0;
+      for (int j = 0; j < 7; ++j)
+        difference =
+            std::max(difference, fabs(remainder(q[j] - rows[m][j], TWO_PI)));
+      duplicate = difference < 1e-9;
+    }
+    if (duplicate) continue;
+    rows[n] = q;
+    const array<double, 3> flipped = q_from_flipped_shoulder(
+        array<double, 6>{q[0], q[1], q[2], q[3], q[4], q[5]});
+    rows[n + 1] = {flipped[0], flipped[1], flipped[2], q[3], q[4], q[5], q[6]};
+    n += 2;
+  }
+  for (unsigned int k = n; k < 8; ++k)
+    fill(rows[k].begin(), rows[k].end(), NAN);
+  return n;
+}
+
+// franka_ik_q4/q5/q6 at a type-2 singularity: type2_locked_rows() with the
+// caller's limits applied.
+static unsigned int type2_locked(const array<double, 3>& r,
+                                 const array<double, 9>& ROE, const int locked,
+                                 const double value,
+                                 array<array<double, 7>, 8>& qsols,
+                                 const SolverTuning& tuning) {
+  const unsigned int n =
+      type2_locked_rows(r, ROE, locked, value, qsols, tuning);
+  for (unsigned int k = 0; k < n; ++k) check_limits(qsols[k], 7, tuning);
+  return n;
+}
+
+// The Jacobian solvers at a type-2 singularity; see save_J_sol() for the
+// shoulder-flipped Jacobian.
+static unsigned int type2_locked_J(
+    const array<double, 3>& r, const array<double, 9>& ROE, const int locked,
+    const double value, array<array<array<double, 6>, 7>, 8>& Jsols,
+    array<array<double, 7>, 8>& qsols, const bool joint_angles,
+    const Frame Jacobian_ee, const SolverTuning& tuning) {
+  array<array<double, 7>, 8> rows;
+  const unsigned int n = type2_locked_rows(r, ROE, locked, value, rows, tuning);
+  for (unsigned int k = 0; k < 8; ++k) {
+    if (k < n && k % 2 == 0) {
+      Jsols[k] = J_from_q(rows[k], Jacobian_ee);
+    } else if (k < n) {
+      Jsols[k] = Jsols[k - 1];
+      for (double& v : Jsols[k][1]) v = -v;
+    } else {
+      for (auto& row : Jsols[k]) fill(row.begin(), row.end(), NAN);
+    }
+    qsols[k] = rows[k];
+    if (k < n && joint_angles)
+      check_limits(qsols[k], 7, tuning);
+    else if (!joint_angles)
+      fill(qsols[k].begin(), qsols[k].end(), NAN);
+  }
+  return n;
+}
+
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q6(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q6,
                           array<array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE_in, q6)) return reject_input(qsols);
-  const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
                             r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
                             r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
-  // The rotation is repaired only past the type-2 hand-over, so that the
-  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
-  // See orthonormalized_rotation().
+    return type2_locked(r, ROE_in, 5, q6, qsols, tuning);
+  // See orthonormalized_rotation(). (The type-2 path repairs its own.)
   array<double, 9> ROE_repaired;
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
@@ -2531,7 +2769,6 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                           const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE_in, q5)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // See "FUNCTIONS FOR Q5 LOCKING" above for the geometry. INPUT/OUTPUT
   // conventions as franka_ik_q6().
@@ -2546,10 +2783,8 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                             r_ES_O[0] * k_in[1] - r_ES_O[1] * k_in[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
-  // The rotation is repaired only past the type-2 hand-over, so that the
-  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
-  // See orthonormalized_rotation().
+    return type2_locked(r, ROE_in, 4, q5, qsols, tuning);
+  // See orthonormalized_rotation(). (The type-2 path repairs its own.)
   array<double, 9> ROE_repaired;
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};
@@ -4091,15 +4326,14 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE[8] - r_ES_O[2] * ROE[5],
                             r_ES_O[2] * ROE[2] - r_ES_O[0] * ROE[8],
                             r_ES_O[0] * ROE[5] - r_ES_O[1] * ROE[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE, q7_sing, Jsols, qsols, output, Jacobian_ee,
-                          tuning);
+    return type2_locked_J(r, ROE, 3, q4, Jsols, qsols, joint_angles,
+                          Jacobian_ee, tuning);
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
                               r_ES_O[2] - dE * ROE[8]};
   array<double, 3> r_O7S_E = {
@@ -4246,18 +4480,15 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
   array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
                             r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
                             r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE_in, q7_sing, Jsols, qsols, output, Jacobian_ee,
-                          tuning);
-  // The rotation is repaired only past the type-2 hand-over, so that the
-  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
-  // See orthonormalized_rotation().
+    return type2_locked_J(r, ROE_in, 5, q6, Jsols, qsols, joint_angles,
+                          Jacobian_ee, tuning);
+  // See orthonormalized_rotation(). (The type-2 path repairs its own.)
   array<double, 9> ROE_repaired;
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
@@ -4438,7 +4669,6 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
   if (!supported_jacobian_frame(Jacobian_ee))
     return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
   // Same geometry and conventions as franka_ik_q5(); Jacobians are saved as
   // a byproduct of the screw axes, like in the other J solvers.
@@ -4453,11 +4683,9 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             r_ES_O[0] * k_in[1] - r_ES_O[1] * k_in[0]};
   if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
       SING_TOL * SING_TOL)
-    return franka_J_ik_q7(r, ROE_in, q7_sing, Jsols, qsols, output,
+    return type2_locked_J(r, ROE_in, 4, q5, Jsols, qsols, joint_angles,
                           Jacobian_ee, tuning);
-  // The rotation is repaired only past the type-2 hand-over, so that the
-  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
-  // See orthonormalized_rotation().
+  // See orthonormalized_rotation(). (The type-2 path repairs its own.)
   array<double, 9> ROE_repaired;
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const array<double, 3> k_E_O = {ROE[2], ROE[5], ROE[8]};

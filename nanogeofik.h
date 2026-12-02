@@ -90,7 +90,11 @@ constexpr JointLimits kFr3JointLimits = {
  */
 struct SolverTuning {
   double q1_sing = PI / 2;  // fallback q1 at a shoulder (type-1) singularity
-  double q7_sing = 0.0;     // fallback q7 at a type-2 singularity
+  // At a type-2 singularity (axis 7 through the shoulder) q4, q5 and q6
+  // barely change along the self-motion. The q4, q5 and q6 solvers then
+  // return, per arm, the configuration nearest this q7 that holds the locked
+  // value exactly, or no rows if the value is out of reach (most are).
+  double q7_sing = 0.0;
   unsigned int n_points = 500;     // swivel coarse sweep points, 2..1000
   unsigned int n_fine_search = 3;  // swivel refinement steps, 0..100
 
