@@ -122,6 +122,9 @@ constexpr double ERR_THRESH = 0.0447;
 const double TAN_ERR_THRESH = tan(ERR_THRESH);
 // max number of points in discretisation for swivel angle solver
 constexpr unsigned int MAX_N_POINTS = 1000;
+// max swivel refinement steps; each refinement scans 2 * n_fine_search
+// sub-samples, so an unbounded value would stall the call.
+constexpr unsigned int MAX_N_FINE_SEARCH = 100;
 // Fast, branch-free atan2.
 //
 // The joint-angle reconstruction evaluates six atan2 calls per assembled arm
@@ -3554,7 +3557,8 @@ static SwivelSample swivel_fine_search(const SwivelGeometry& g,
                                        const double fine_step,
                                        const SwivelStepTable& fine_table,
                                        const double half_step_cos,
-                                       const double half_step_sin) {
+                                       const double half_step_sin,
+                                       const unsigned int n_fine_search) {
   array<double, 2> best_q7s = {q7m, q7m};
   array<double, 2> min_errs = {1e15, 1e15};
   array<double, 2> min_signed_errs = {1e15, 1e15};
@@ -3566,12 +3570,18 @@ static SwivelSample swivel_fine_search(const SwivelGeometry& g,
   double cos_delta[kSwivelLanes], sin_delta[kSwivelLanes];
   double q7_lane[kSwivelLanes];
   SwivelBatch batch;
-  while (q7j < q7_end) {
+  // The cell holds 2 * n_fine_search steps, so the float test below stops
+  // after that many samples, or one more from rounding. Also count them: with
+  // a q7 range narrow enough, q7j + fine_step rounds back to q7j and the test
+  // alone never fails.
+  unsigned int samples_left = 2 * n_fine_search + 1;
+  while (samples_left > 0 && q7j < q7_end) {
     fill_lane_angles(fine_table, c, s, cos_delta, sin_delta);
     int count = 0;
-    while (count < kSwivelLanes && q7j < q7_end) {
+    while (count < kSwivelLanes && samples_left > 0 && q7j < q7_end) {
       q7_lane[count++] = q7j;
       q7j += fine_step;
+      --samples_left;
     }
     swivel_sample_batch(g, cos_delta, sin_delta, false, batch);
     for (int lane = 0; lane < count; ++lane) {
@@ -3646,7 +3656,7 @@ static void run_swivel_sweep(const SwivelGeometry& g,
         case SwivelGate::kNearSingular: {
           const SwivelSample refined = swivel_fine_search(
               g, q7, cos_delta[lane], sin_delta[lane], q7_step, fine_step,
-              fine_table, half_step_cos, half_step_sin);
+              fine_table, half_step_cos, half_step_sin, n_fine_search);
           sweep.signed_errors[i] = refined.signed_errors;
           sweep.q7s[i] = refined.q7s;
           break;
@@ -3824,7 +3834,8 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;
-  if (n_points < 2 || n_points > MAX_N_POINTS) {
+  if (n_points < 2 || n_points > MAX_N_POINTS ||
+      n_fine_search > MAX_N_FINE_SEARCH) {
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
   }
@@ -4567,7 +4578,8 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;
-  if (n_points < 2 || n_points > MAX_N_POINTS) {
+  if (n_points < 2 || n_points > MAX_N_POINTS ||
+      n_fine_search > MAX_N_FINE_SEARCH) {
     for (unsigned int i = 0; i < qsols.size(); ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);

@@ -455,6 +455,9 @@ Each solver uses the subset that applies to it: `q1_sing` everywhere,
 `q7_sing` for q4/q5/q6, `n_points`/`n_fine_search` for swivel, and the limit
 settings for every solver.
 
+The swivel solvers return 0 solutions unless `2 <= n_points <= 1000` and
+`n_fine_search <= 100`.
+
 ---
 ### Jacobian Output Mode (`Output`)
 

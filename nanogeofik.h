@@ -90,8 +90,8 @@ constexpr JointLimits kFr3JointLimits = {
 struct SolverTuning {
   double q1_sing = PI / 2;  // fallback q1 at a shoulder (type-1) singularity
   double q7_sing = 0.0;     // fallback q7 at a type-2 singularity
-  unsigned int n_points = 500;     // swivel coarse sweep points
-  unsigned int n_fine_search = 3;  // swivel refinement steps
+  unsigned int n_points = 500;     // swivel coarse sweep points, 2..1000
+  unsigned int n_fine_search = 3;  // swivel refinement steps, 0..100
 
   LimitPreset limit_preset = LimitPreset::Panda;
   const JointLimits* custom_limits = nullptr;
