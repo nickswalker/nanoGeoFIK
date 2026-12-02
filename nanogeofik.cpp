@@ -36,16 +36,12 @@
 // includers are not handed a `using namespace std`.
 using namespace std;
 
+// Diagnostics for failed solves, on stderr with NANOGEOFIK_VERBOSE; otherwise
+// compiled out.
 #ifdef NANOGEOFIK_VERBOSE
-static std::ostream& nanogeofik_log() { return std::cerr; }
+#define NANOGEOFIK_LOG(message) (std::cerr << "nanoGeoFIK: " << (message) << '\n')
 #else
-static std::ostream& nanogeofik_log() {
-  static struct NullBuffer : std::streambuf {
-    int overflow(int c) override { return c; }
-  } buffer;
-  static std::ostream stream(&buffer);
-  return stream;
-}
+#define NANOGEOFIK_LOG(message) ((void)0)
 #endif
 
 constexpr double d1 = 0.333;
@@ -1057,7 +1053,7 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
+    NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
     for (auto& solution : qsols) fill(solution.begin(), solution.end(), NAN);
     return 0;
   }
@@ -1178,7 +1174,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
     if (-lp2 <= TRIG_DOMAIN_TOL * lo2)
       lp2 = 0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) fill(qsols[i].begin(), qsols[i].end(), NAN);
       return 0;
     }
@@ -1201,7 +1197,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
   // fixed condition
   if (!clamp_trig_roundoff(tmp)) {
     {
-      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -1306,7 +1302,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   // Clamp round-off only: anything larger is a real offset.
   if (tmp < 0 && -tmp <= TRIG_DOMAIN_TOL * b1 * b1) tmp = 0;
   if (tmp < 0) {
-    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
+    NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
     }
@@ -1432,7 +1428,7 @@ static inline unsigned int franka_ik_q6_assemble(
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
       }
@@ -3848,7 +3844,7 @@ unsigned int franka_ik_swivel(const array<double, 3>& r,
     return 0;
   }
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: r_O7S_O is near zero";
+    NANOGEOFIK_LOG("ERROR: r_O7S_O is near zero");
     for (int i = 0; i < 8; i++) fill(qsols[i].begin(), qsols[i].end(), NAN);
     return 0;
   }
@@ -3905,7 +3901,7 @@ double franka_swivel(const array<double, 7>& q) {
   array<double, 3> r7 = {position[0], position[1], position[2]};
   double tmp = Norm(r7);
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: r7 is near zero";
+    NANOGEOFIK_LOG("ERROR: r7 is near zero");
     return NAN;
   }
   array<double, 3> u_O7S_O = {r7[0] / tmp, r7[1] / tmp, r7[2] / tmp};
@@ -3942,7 +3938,7 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
   double l = Norm(r6);
   double tmp = (b1 * b1 - l * l - b2 * b2) / (-2 * l * b2);
   if (!clamp_trig_roundoff(tmp)) {
-    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
+    NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4062,7 +4058,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
     if (-lp2 <= TRIG_DOMAIN_TOL * lo2)
       lp2 = 0;
     else {
-      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4090,7 +4086,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   double tmp = (Lp2 + a7 * a7 - lp2) / (2 * sqrt_Lp2 * a7);
   if (!clamp_trig_roundoff(tmp)) {
     {
-      nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4249,7 +4245,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
       tmp = 1.0;
     else {
-      nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
+      NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
         for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
@@ -4599,7 +4595,7 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
     return 0;
   }
   if (tmp < SING_TOL) {
-    nanogeofik_log() << "ERROR: r_O7S_O is near zero";
+    NANOGEOFIK_LOG("ERROR: r_O7S_O is near zero");
     for (int i = 0; i < 8; ++i) {
       fill(qsols[i].begin(), qsols[i].end(), NAN);
       for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
