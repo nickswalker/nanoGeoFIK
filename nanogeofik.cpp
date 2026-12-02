@@ -429,6 +429,24 @@ static const array<double, 9>& orthonormalized_rotation(
   return repaired;
 }
 
+// The franka_J_ik_* solvers assemble Jacobians for these frames only.
+static bool supported_jacobian_frame(const Frame frame) {
+  return frame == Frame::EndEffector || frame == Frame::Flange ||
+         frame == Frame::Link6;
+}
+
+// Any other frame: NaN-fill both outputs and report no solutions.
+static unsigned int reject_jacobian_frame(
+    array<array<array<double, 6>, 7>, 8>& Jsols,
+    array<array<double, 7>, 8>& qsols) {
+  NANOGEOFIK_LOG("ERROR: Jacobian frame must be EndEffector, Flange or Link6");
+  for (unsigned int i = 0; i < 8; ++i) {
+    fill(qsols[i].begin(), qsols[i].end(), NAN);
+    for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
+  }
+  return 0;
+}
+
 static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
                        const array<double, 3>& s4, const array<double, 3>& s5,
                        const array<double, 3>& s6, const array<double, 3>& s7,
@@ -436,9 +454,9 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
                        const array<double, 3>& r_EO_O,
                        array<array<array<double, 6>, 7>, 8>& Jsols,
                        const int index, const Frame Jacobian_ee) {
-  // saves the two Jacobian solutions for the given joint axes at Jsols[2*index]
-  // and Jsols[2*index+1]. Jacobian_ee is the frame of the Jacobian end-effector
-  // ('6', '8', 'F' or 'E') r4 = r_4S_O r5 = r_5S_O
+  // Writes the Jacobians (transposed) of an arm and of its shoulder flip to
+  // Jsols[2*index] and Jsols[2*index+1], with moments about the origin of
+  // Jacobian_ee.  r4 = r_4S_O, r5 = r_5S_O.
   array<double, 3> r_1ee_O, r_4ee_O, r_5ee_O;
   if (Jacobian_ee == Frame::Link6) {
     // r_P6_O = r_PS_O + r_S6_O
@@ -3921,6 +3939,8 @@ unsigned int franka_J_ik_q7(const array<double, 3>& r,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
+  if (!supported_jacobian_frame(Jacobian_ee))
+    return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
   const array<double, 3> i_E_O = {ROE[0], ROE[3], ROE[6]};
   const array<double, 3> j_E_O = {ROE[1], ROE[4], ROE[7]};
@@ -4029,6 +4049,8 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
+  if (!supported_jacobian_frame(Jacobian_ee))
+    return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
@@ -4181,6 +4203,8 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
+  if (!supported_jacobian_frame(Jacobian_ee))
+    return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
   array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
@@ -4370,6 +4394,8 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
                             const Output output, const Frame Jacobian_ee,
                             const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
+  if (!supported_jacobian_frame(Jacobian_ee))
+    return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
   const double q7_sing = tuning.q7_sing;
   // Closed-form analytical IK with q5 as free variable via quartic reduction.
@@ -4567,6 +4593,8 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
                                 const Output output, const Frame Jacobian_ee,
                                 const SolverTuning& tuning) {
   const bool joint_angles = (output == Output::JointsAndJacobian);
+  if (!supported_jacobian_frame(Jacobian_ee))
+    return reject_jacobian_frame(Jsols, qsols);
   const double q1_sing = tuning.q1_sing;
   const unsigned int n_points = tuning.n_points;
   const unsigned int n_fine_search = tuning.n_fine_search;

@@ -200,7 +200,7 @@ Solves the IK with $q_4$ as the free redundancy parameter, generating the Jacobi
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
-* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
+* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
@@ -224,7 +224,7 @@ Solves the IK with $q_5$ as the free redundancy parameter in closed form, genera
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
-* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
+* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
@@ -248,7 +248,7 @@ Solves the IK with $q_6$ as the free redundancy parameter, generating the Jacobi
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
-* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
+* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
@@ -272,7 +272,7 @@ Solves the IK with $q_7$ as the free redundancy parameter, generating the Jacobi
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
-* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
+* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---
@@ -296,7 +296,7 @@ Solves the IK with the swivel angle as the free redundancy parameter, generating
 * `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
 * `qsols` array to store up to 8 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
-* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). 
+* `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
 
 ---

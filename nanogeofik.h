@@ -185,7 +185,8 @@ unsigned int franka_ik_swivel(const std::array<double, 3>& r,
 //   output       required; Output::JointsAndJacobian to fill qsols as well as
 //                Jsols, Output::JacobianOnly to skip the joint-angle recovery.
 //                Never defaulted -- under JacobianOnly qsols comes back NaN.
-//   Jacobian_ee  frame the Jacobian is expressed in.
+//   Jacobian_ee  frame the Jacobian is expressed in: EndEffector, Flange or
+//                Link6. Any other frame returns 0 solutions.
 // ============================================================================
 
 /**
