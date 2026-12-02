@@ -24,9 +24,8 @@
 #include <cmath>
 #include <iostream>
 
-// The swivel sweep ships an AVX2/AVX-512 batch kernel
-// alongside the portable one below, selected once per call by CPU feature
-// detection.
+// The swivel sweep has AVX2/AVX-512 batch kernels alongside the portable one,
+// selected once per call by CPU feature detection.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
 #include <immintrin.h>
 #define NANOGEOFIK_HAVE_AVX2_SWIVEL 1
@@ -66,12 +65,7 @@ constexpr double b2 = 0.39276233271534583;
 constexpr double Q7_ELBOW_WINDOW_TOP = b1 + b2 - 1e-14;
 // beta1 = arctan(a4/d3)
 constexpr double beta1 = 0.25537561488738186;
-// Exact trigonometric values implied by beta1 = atan(a4 / d3).
-//
-// Beta1 = atan(a4 / d3) is a fixed geometric constant.  Every geometric
-// branch rotates r4 about s4 by this fixed angle, and passing the angle to the
-// general rotate_by_axis_angle made every solve evaluate sincos at run time
-// (the callee is not inlined, so the compiler could not fold it).
+// Exact trigonometric values of beta1, so its rotations need no sincos.
 constexpr double sin_beta1 = a4 / b1;
 constexpr double cos_beta1 = d3 / b1;
 // beta2 = arctan(a5/d5)
@@ -84,9 +78,8 @@ constexpr double cos_beta2 = d5 / b2;
 constexpr double SING_TOL = 1e-5;
 
 // The shoulder fallback divides by the horizontal projection of the third joint
-// axis. Double precision remains well-conditioned far closer to zero than the
-// geometric assembly tests above; using their 1e-5 tolerance here needlessly
-// replaced valid near-singular solutions with an arbitrary q1 value.
+// axis, which stays well-conditioned far closer to zero than SING_TOL; a looser
+// tolerance would replace valid near-singular solutions with q1 = q1_sing.
 constexpr double SHOULDER_SING_TOL = 1e-8;
 
 // The closed-form q6 construction divides by sin(q6): its cone step
@@ -129,29 +122,14 @@ constexpr unsigned int MAX_N_POINTS = 1000;
 // max swivel refinement steps; each refinement scans 2 * n_fine_search
 // sub-samples, so an unbounded value would stall the call.
 constexpr unsigned int MAX_N_FINE_SEARCH = 100;
-// Fast, branch-free atan2.
+// Branch-free atan2, within 2 ulp of glibc and exact on every IEEE-754 special
+// case (signed zeros, infinities, NaNs, subnormals).  Joint reconstruction
+// calls it six times per arm; without branches, runs of calls vectorize.
 //
-// The joint-angle reconstruction evaluates six atan2 calls per assembled arm
-// (and up to four arms per solve), and the swivel sweep evaluates one per
-// accepted sample, which made libm's atan2 roughly 40% of every direct-solver
-// call.  glibc's atan2 is correctly rounded to under one ulp, which it buys
-// with several data-dependent branches and a double-double fallback path.  The
-// solver does not need that: a joint angle carrying a couple of ulps of error
-// perturbs the reconstructed pose by ~1e-16 m, four orders of magnitude below
-// the tightest tolerance anything here is checked against.
-//
-// So use the classic reduction instead.  Fold the argument into the first
-// octant, fold [tan(pi/8), 1] onto [-tan(pi/8), 0] via
-// atan(t) = pi/4 + atan((num - den) / (num + den)) so a single division and a
-// single polynomial cover the quadrant, then evaluate FDLIBM's degree-11
-// minimax for atan(u)/u (valid to under one ulp for |u| <= 7/16, comfortably
-// wider than the tan(pi/8) = 0.4143 the folding produces).  Measured against
-// glibc over 4e6 random and 8e6 swept argument pairs the result is within 2
-// ulp, and every IEEE-754 special case (signed zeros, infinities, NaNs,
-// subnormals) agrees exactly.
-//
-// Written without branches so it stays cheap when called on unpredictable data
-// and so a run of independent calls can vectorize.
+// The argument is folded into the first octant, then [tan(pi/8), 1] onto
+// [-tan(pi/8), 0] via atan(t) = pi/4 + atan((num - den) / (num + den)), so one
+// division and FDLIBM's degree-11 minimax for atan(u)/u (under one ulp for
+// |u| <= 7/16) cover the quadrant.
 namespace nanogeofik_atan {
 
 // FDLIBM aT[]: atan(u) = u - u * (odd(u^2) + even(u^2)), |u| <= 7/16.
@@ -238,8 +216,7 @@ inline AtanReduction atan2_reduce(const double y, const double x) {
   return reduction;
 }
 
-// Undo the octant reduction.  Each pi constant is split so the offset it
-// contributes stays exact to about 1e-33.
+// Undo the octant reduction.
 inline double atan2_finish(double r, const unsigned char octant,
                            const double y) {
   if (octant & kFolded) r = (kPiOver4Hi + r) + kPiOver4Lo;
@@ -256,26 +233,10 @@ inline double atan2(const double y, const double x) {
 
 }  // namespace nanogeofik_atan
 
-// Branch-free sincos for the root scans.
-//
-// The q5 root scan evaluates its locking equation at several hundred
-// abscissae per solve, and every one of them needs both cos(delta) and
-// sin(delta).  Routed through libm that is the single largest line in the
-// solver's profile: glibc's sincos is correctly rounded, which it pays for
-// with data-dependent branches and a multi-precision reduction path, and
-// those branches also stop the surrounding loop from vectorizing.
-//
-// The scan does not need correct rounding.  Its abscissae are angles in
-// |delta| < 4 (the range of pi/4 - q7 over joint 7's limits), so a single
-// Cody-Waite step against a two-part pi/2 reduces them exactly: kPio2Hi
-// carries 33 significant bits, so k*kPio2Hi is exact for the |k| <= 3 this
-// range produces, and the neglected third part contributes below 1e-20.
-// FDLIBM's minimax kernels then cover |r| <= pi/4.  Measured against glibc
-// over 4e7 abscissae spanning the scan range the worst absolute error is one
-// machine epsilon in both outputs, four orders of magnitude below the
-// tightest tolerance the solver checks a residual against, and the unit
-// circle closes to 2 eps.  Written without branches so a run of independent
-// calls vectorizes.
+// Branch-free sincos, within one machine epsilon of glibc on joint angles,
+// so runs of calls vectorize.  A single Cody-Waite step against a two-part
+// pi/2 reduces the argument (kPio2Hi carries 33 significant bits, so k*kPio2Hi
+// is exact for small k), and FDLIBM's minimax kernels cover |r| <= pi/4.
 namespace nanogeofik_sincos {
 
 constexpr double kPio2Hi = 1.57079632673412561417e+00;
@@ -337,16 +298,11 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
 #define NANOGEOFIK_COLD
 #endif
 
-// Runtime CPU dispatch for the public solvers.  The hot kernels are
-// straight-line double arithmetic that the compiler vectorizes; under the
-// baseline x86-64 ISA it only reaches SSE2's two doubles per vector, and no
-// FMA.  Cloning each entry point for "avx2,fma" and letting every internal
-// helper inline into the clones gives the same operations four-wide with
-// fused multiply-adds on CPUs that support them, while the default clone
-// keeps bit-identical-to-before behavior everywhere else.  Dispatch happens
-// once per public call through the ELF IFUNC resolver, which is negligible
-// next to even the cheapest solve.  Results may differ by at most an ulp
-// between clones where a mul/add pair contracts into an fma.
+// Runtime CPU dispatch for the public solvers (GCC on x86-64 ELF).  Each entry
+// point is cloned for x86-64-v4 and -v3, with its helpers inlined, so the
+// vectorized kernels get AVX2/AVX-512 and FMA where the CPU has them; the
+// IFUNC resolver picks a clone once per call.  Clones may differ by an ulp
+// where a mul/add pair contracts into an fma.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
     defined(__ELF__)
 #define NANOGEOFIK_TARGET_CLONES \
@@ -413,9 +369,9 @@ static double Norm(const array<double, 3>& u) {
   return sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
 }
 
-// The q5 and q6 solvers rely on identities that assume ROE is orthonormal.
-// So such an input is re-orthonormalized,
-// by Gram-Schmidt from the approach axis k (which fixes the wrist centre).
+// The q5 and q6 solvers rely on identities that assume ROE is orthonormal, so
+// a rotation off by more than this is re-orthonormalized by Gram-Schmidt from
+// the approach axis k (which fixes the wrist centre).
 constexpr double ROTATION_DEFECT_TOL = 1e-12;
 
 static const array<double, 9>& orthonormalized_rotation(
@@ -527,8 +483,7 @@ static void save_J_sol(const array<double, 3>& s2, const array<double, 3>& s3,
   // Jacobian_ee.  r4 = r_4S_O, r5 = r_5S_O.
   array<double, 3> r_1ee_O, r_4ee_O, r_5ee_O;
   if (Jacobian_ee == Frame::Link6) {
-    // r_P6_O = r_PS_O + r_S6_O
-    //          r_PS_O - r_6S_O remember r_6S_O = r_5S_O
+    // r_P6_O = r_PS_O - r_6S_O, and r_6S_O = r_5S_O.
     r_1ee_O = {-r5[0], -r5[1], -r5[2]};
     r_4ee_O = {r4[0] - r5[0], r4[1] - r5[1], r4[2] - r5[2]};
     r_5ee_O = {0, 0, 0};
@@ -605,14 +560,6 @@ static double signed_angle(const array<double, 3>& v1,
   return nanogeofik_atan::atan2(Dot(Cross(v1, v2), s), Dot(v1, v2));
 }
 
-// The six atan2 evaluations are independent of each
-// other, and nanogeofik_atan::atan2 is branch-free, so the arguments are
-// gathered first and the transcendentals are evaluated in one fixed-length
-// loop.  That loop vectorizes, which matters because these six calls were the
-// single largest cost in every direct solver (four assembled arms per solve,
-// six calls each).  The two variants that take a joint angle as given still
-// evaluate all six and discard one: a vectorized six is cheaper than a scalar
-// five.
 static const array<double, 3> kAxisY = {0.0, 1.0, 0.0};
 static const array<double, 3> kAxisZ = {0.0, 0.0, 1.0};
 
@@ -625,6 +572,8 @@ static inline double triple_product(const array<double, 3>& v1,
          (v1[0] * v2[1] - v2[0] * v1[1]) * s[2];
 }
 
+// kCount independent atan2(sines[i], cosines[i]), staged so that the
+// polynomial, most of the cost, runs as one vectorizable loop.
 template <int kCount>
 static inline void signed_angles(const double* sines, const double* cosines,
                                  double* angles) {
@@ -666,13 +615,10 @@ static inline void check_limits_impl(array<double, 7>& q,
 
 #pragma unroll
   for (int i = 0; i < N; i++) {
-    // Joint angles reconstructed by q_from_axes come from atan2 and are
-    // already in [-pi, pi]. Relative to any normal joint-limit midpoint they
-    // therefore need at most one turn of wrapping. Avoid evaluating sin,
-    // cos, and atan2 again for every angle in every geometric branch. Keep
-    // the general identity as a cold fallback for unusually large values
-    // supplied directly as the redundancy parameter (or unusual custom
-    // limits), preserving the original behavior for arbitrary inputs.
+    // Angles from q_from_axes are in [-pi, pi], so relative to a limit
+    // midpoint they need at most one turn of wrapping.  Values further out
+    // (a large redundancy parameter, or unusual custom limits) take the
+    // general atan2 wrap.
     double centered;
     if constexpr (Preset == LimitPreset::Panda || Preset == LimitPreset::FR3) {
       // For Panda & FR3, joints 0, 1, 2, 4, 6 are symmetric (middle == 0.0)
@@ -764,9 +710,8 @@ static inline void check_limits(array<double, 7>& q, int n) {
 //   s1=z, s2=y, s3=z, s4=-y, s5=z, s6=-y, s7=-z,
 //
 // those propagated reference axes are already available from neighboring
-// solved axes: y, z, -s2, s3, s4, and -s5 respectively.  Using them directly
-// is algebraically identical, but removes the temporary Eigen Jacobian and 20
-// vector rotations from every geometric branch.
+// solved axes: y, z, -s2, s3, s4, and -s5 respectively, so no rotations are
+// needed.
 static array<double, 6> q_from_axes(const array<double, 3>& s2,
                                     const array<double, 3>& s3,
                                     const array<double, 3>& s4,
@@ -848,19 +793,16 @@ static double opposite_principal_angle(const double angle) {
 static array<double, 3> q_from_flipped_shoulder(const array<double, 6>& q) {
   // The second spherical-shoulder assembly negates s2.  In Algorithm 1 this
   // negates q2's rotation axis and reverses the reference directions for q1
-  // and q3.  Consequently its first three angles follow directly from the
-  // already recovered branch: opposite(q1), -q2, opposite(q3).  Re-running
-  // three signed-angle atan2 evaluations is redundant.
+  // and q3, so its first three angles follow from the recovered branch:
+  // opposite(q1), -q2, opposite(q3).
   return {opposite_principal_angle(q[0]), -q[1],
           opposite_principal_angle(q[2])};
 }
 
-// whole Jacobian and q
+// J is the transposed Jacobian, R the rotation of frame ee, which must be
+// Frame::EndEffector or Frame::Flange.
 array<double, 7> J_to_q(const array<array<double, 6>, 7>& J,
                         const array<array<double, 3>, 3>& R, const Frame ee) {
-  // J is the transpose of the Jacobian
-  // R is the rotation matrix of frame ee
-  // ee must be a frame attached to the gripper: "E", "F" or "8".
   array<double, 7> q;
   array<double, 3> i7, ie, s2, s3, s4, s5, s6, s7;
   s2 = {J[1][0], J[1][1], J[1][2]};
@@ -986,18 +928,10 @@ static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation, double c,
 template <bool fast>
 static array<array<double, 6>, 7> chain_J_from_q(const array<double, 7>& q,
                                                  const Frame ee) {
-  // returns J^T for a given vector of joint angles, q. The end-effector frame
-  // is ee OUTPUT: J^T \in R^(7,6): array<array<double,6>,7> INPUT: q \in R^7:
-  // array<double,7>
-  //        ee
-  //
-  // The chain is propagated by rotating the three
-  // rotation columns directly (the same scheme as franka_flange_fk) instead of
-  // building nine homogeneous matrices and multiplying them sequentially; the
-  // screw axes and origins are snapshotted as each joint frame is reached. The
-  // adjoint transform that shifts the linear rows to the end-effector origin
-  // is applied inline: v' = v + (-p_ee) x omega. Same algebra, no 4x4
-  // products.
+  // J^T (7 x 6) at q, with moments about the origin of frame ee.  The chain
+  // propagates the three rotation columns, as franka_flange_fk does, and
+  // records each joint's screw axis and origin as it is reached; the shift
+  // to the ee origin is v' = v + (-p_ee) x omega.
   const unsigned int een = ee_number(ee);
   const unsigned int cols = een >= 7 ? 7 : een;
 
@@ -1095,10 +1029,8 @@ static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
 
 template <bool fast>
 static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
-  // The adjacent transforms consist only of z joint rotations and fixed +/-pi/2
-  // x rotations. Propagating the three rotation columns directly avoids
-  // creating nine 4x4 matrices and performing seven general homogeneous
-  // multiplications.
+  // The adjacent transforms are only z joint rotations and fixed +/-pi/2
+  // x rotations, so the three rotation columns are propagated directly.
   Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
   Eigen::Vector3d position(0.0, 0.0, d1);
   const JointTrig<7, fast> trig(q);
@@ -1205,17 +1137,10 @@ unsigned int franka_ik_q7(const array<double, 3>& r,
   array<array<double, 3>, 4> s5s;
   array<double, 4> inverse_s4_norms;
   double sa2, ca2;
-  // The elbow-down assembly (branch 1) is generated only inside the flat
-  // window d3+d5 < l < b1+b2.  That condition is algebraically identical to
-  // sin(alpha2) > 0 on this branch: at l = d3+d5 the triangle angle at O6
-  // equals beta2 exactly, and with a4 == a5 the equivalence is exact.  Its
-  // purpose is therefore not collision filtering -- on the Panda, link
-  // interference is encoded in the joint limits themselves (joint 4 may
-  // not cross zero), and every elbow-down assembly outside the window has
-  // q4 >= 0, i.e. violates the limits and would be rejected by
-  // check_limits() anyway (verified structurally over 2e6 samples).  It
-  // also happens to be the region where sin(alpha2) < 0, where a
-  // |sa2|-normalized s4 would not close the chain.
+  // The elbow-down assembly (branch 1) is generated only inside the window
+  // d3+d5 < l < b1+b2, which is exactly where sin(alpha2) > 0 on this branch
+  // (with a4 == a5).  Outside it the assembly has q4 >= 0, past joint 4's
+  // limit, and a |sa2|-normalized s4 would not close the chain.
   int n_alphs = 1;
   unsigned int n_sols = 0;
   if (d3 + d5 < l && l < Q7_ELBOW_WINDOW_TOP) n_alphs = 2;
@@ -1542,14 +1467,14 @@ static inline unsigned int franka_ik_q6_assemble(
   // ~5 significant digits. The parallel construction works with O(1)
   // quantities and stays exact across this whole sliver, so it goes first.
   // It can fail to assemble for individual poses, though; those fall
-  // through to the closed form so coverage never regresses.
+  // through to the closed form.
   if (allow_parallel && sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
     const unsigned int n_parallel =
         franka_ik_q6_parallel(r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols, tuning);
     if (n_parallel > 0) return n_parallel;
   }
 
-  // NON-PARALLEL CASE:
+  // Not wrist-parallel: the closed form.
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
   const double cg1 = -cos_q6;  // cos(pi-q6)
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],
@@ -2082,12 +2007,10 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 // q5 locking
 // ============================================================================
 //
-// The paper (Sec. 2) leaves the solver with q5 as free variable to future
-// work because "it is geometrically the most complex", and judges that
-// eliminating the wrist-cone angle "leaves a single scalar equation in the
-// wrist-circle angle delta = pi/4 - q7 whose algebraic degree rules out a
-// radical solution".  The equation does reduce, and in the right variable it
-// reduces all the way to a quartic, so the solver here is closed-form.
+// The paper (Sec. 2) leaves the q5 solver to future work.  Eliminating the
+// wrist-cone angle leaves one scalar equation in the wrist-circle angle
+// delta = pi/4 - q7, which in the right variable reduces to a quartic, so the
+// solver here is closed-form.
 //
 // Frame C is built as in Sec. 3: k_C = -r6/l, i_C = (k_C x s6)/|k_C x s6|,
 // j_C = k_C x i_C, with the solved wrist axes written as
@@ -2860,15 +2783,11 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                           const SolverTuning& tuning) {
   if (!valid_ik_input(r, ROE_in, q5, tuning)) return reject_input(qsols);
   const double q1_sing = tuning.q1_sing;
-  // Closed-form analytical IK with q5 as free variable via quartic reduction.
-  // See "FUNCTIONS FOR Q5 LOCKING" above for the geometry. INPUT/OUTPUT
-  // conventions as franka_ik_q6().
+  // Closed form via the quartic of the q5 locking section above.
   const array<double, 3> k_in = {ROE_in[2], ROE_in[5], ROE_in[8]};
   const array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
-  // Type-2 singularity: when axis 7 passes through S, the self-motion spins
-  // the arm about S7 without changing q4, q5 or q6, so q5 stops being a
-  // usable free variable. Hand the problem to the q7 solver with the
-  // user's emergency value, like franka_ik_q6().
+  // Type-2 singularity: when axis 7 passes through S, the self-motion barely
+  // changes q4, q5 or q6; see type2_locked_rows().
   array<double, 3> tmp_v = {r_ES_O[1] * k_in[2] - r_ES_O[2] * k_in[1],
                             r_ES_O[2] * k_in[0] - r_ES_O[0] * k_in[2],
                             r_ES_O[0] * k_in[1] - r_ES_O[1] * k_in[0]};
@@ -2899,7 +2818,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
     if (!assemble_q5_arm(roots[i], i_E_O, j_E_O, r_O7S_O, cos_q5, q1_sing, s2,
                          s3, s4, s5, s6, r4, r6))
       continue;
-    // Guard against spurious scan roots: the assembled arm must actually
+    // Guard against spurious roots: the assembled arm must actually
     // carry the requested joint value.
     if (fabs(q5_wrap_two_pi(signed_angle(s4, s6, s5) - q5)) >
         Q5_LOCK_VERIFY_TOL)
@@ -2933,15 +2852,9 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
 // Swivel angle
 // ============================================================================
 
-// The q7 sweep rests on the observation that every quantity it needs from a
-// sample is a scalar, and that each of those scalars is an affine function of
-// (cos(delta), sin(delta)) with delta = pi/4 - q7.  Evaluating the full 3-D
-// build per sample instead -- i_6 and s_6, r_6, a normalized frame-C triad,
-// two cone branches assembled as vectors, then cross and dot products per
-// branch -- costs nine divisions, four square roots and a dozen vector
-// temporaries for two numbers.
-//
-// The reduction uses:
+// The q7 sweep needs only scalars from each sample, each an affine function
+// of (cos(delta), sin(delta)) with delta = pi/4 - q7, so it never builds the
+// arm's vectors.  The reduction uses:
 //
 //   i_6 = c*i_E + s*j_E,  s_6 = c*j_E - s*i_E,  r_6 = r_O7S - a7*i_6
 //   l^2 = |r_O7S|^2 + a7^2 - 2*a7*(r_O7S . i_6)        (i_6 . i_6 = 1)
@@ -2977,9 +2890,9 @@ struct SwivelGeometry {
 };
 
 // Stereographic reference normal (Elias & Wen, 2024).
-// Places the single algorithmic singularity ray at -z (pointing straight down
-// into the robot base/table, 100% outside the reachable workspace). With e_t =
-// [0, 0, 1] and e_r = [0, 1, 0]:
+// Places the single algorithmic singularity ray at -z, pointing down into the
+// robot's base, outside the reachable workspace. With e_t = [0, 0, 1] and
+// e_r = [0, 1, 0]:
 //   n1(u) = e_r - (u . e_r)/(1 + u_z) * (u + e_t)
 //
 // 1 + u_z cancels as u approaches -z, so below the equator it is taken from
@@ -3029,20 +2942,13 @@ enum class SwivelGate {
   kNearSingular,  // inside a band where the construction is ill-conditioned
 };
 
-// Number of q7 samples evaluated together.  Sweep samples are mutually
-// independent, and each one's arithmetic is a long serial chain of square roots
-// and divisions, so the scalar kernel spends most of its time waiting.
-// Evaluating a few at a time lets the hardware overlap those chains and lets
-// the SIMD kernels cover the batch with whole vectors: eight lanes fill one
-// AVX-512 vector or two AVX2 vectors exactly, and the fine search's default
-// scan (2 * n_fine_search = 6 sub-samples at n_fine_search = 3) still fits in
-// a single batch -- it just reads only the first `count` lanes.
+// Number of q7 samples evaluated together, so their serial chains of square
+// roots and divisions overlap: one AVX-512 vector or two AVX2 vectors.  The
+// fine search's default scan (6 sub-samples) fits in one batch.
 constexpr int kSwivelLanes = 8;
 
 // How many batches the (cos, sin) recurrence runs before being re-anchored with
-// a fresh sincos.  Each rotation costs about an ulp, so this bounds the drift
-// well below anything the sweep can notice while keeping the sincos count
-// negligible.
+// a fresh sincos.  Each rotation costs about an ulp of drift.
 constexpr unsigned int kSwivelReanchorBlocks = 16;
 
 // Per-lane outcome of the two acceptance tests.  The sweep and the fine search
@@ -3105,18 +3011,11 @@ static inline bool trig_domain_ok(const double value) {
 // NaNs, which is harmless because nothing reads its results) and is identified
 // afterwards from the acceptance tests.
 //
-// Deliberately split into single-purpose stages.  A square root and a clamp in
-// the same loop cannot vectorize: without -fno-math-errno, sqrt keeps a branch
-// to a libm call unless the compiler can prove the argument is non-negative,
-// and it only manages that when the proof (an fabs or a sum of squares) sits
-// lexically inside the sqrt's own argument -- which rules out first clamping
-// into a temporary.  Splitting the stages satisfies both, so every stage below
-// becomes one or two SIMD instructions instead of four scalar ones.
-//
-// The fabs guards replace std::max(0.0, x): each argument is non-negative by
-// construction (1 - c*c for a c already clamped into [-1, 1] cannot round
-// above 1, and l^2 is a squared length), so the guard only absorbs round-off,
-// exactly as the max did.
+// Split into single-purpose loops so each vectorizes: without -fno-math-errno
+// the compiler keeps a libm branch in sqrt unless an fabs or a sum of squares
+// sits lexically inside its argument, which rules out clamping into a
+// temporary first.  The fabs guards only absorb round-off; every argument is
+// non-negative by construction.
 struct SwivelPrefix {
   double p[kSwivelLanes];
   double l2[kSwivelLanes];
@@ -5842,7 +5741,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
     }
     return n;
   }
-  // NON-PARALLEL CASE:
+  // Not wrist-parallel: the closed form.
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
   const double cg1 = -cos_q6;  // cos(pi-q6)
   array<double, 3> r_O7S_O = {r_ES_O[0] - dE * ROE[2], r_ES_O[1] - dE * ROE[5],

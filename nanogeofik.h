@@ -12,8 +12,8 @@
 constexpr double PI = 3.14159265358979323846;
 
 enum class Frame : uint8_t {
-  EndEffector = 0,  // Hand TCP / panda_hand_tcp (formerly 'E')
-  Flange,  // Link 8 / Flange / panda_link8 (formerly 'F' / '8')
+  EndEffector = 0,  // Hand TCP / panda_hand_tcp
+  Flange,  // Link 8 / Flange / panda_link8
   Link7,   // Link 7 / panda_link7
   Link6,   // Link 6 / panda_link6
   Link5,   // Link 5 / panda_link5
@@ -36,13 +36,13 @@ enum class Output : uint8_t {
 };
 
 /**
- * @brief Robot model / limit preset for compile-time limit optimization.
+ * @brief The joint limits solutions are wrapped into and checked against.
  */
 enum class LimitPreset : uint8_t {
-  Panda = 0,  // Franka Emika Panda / FER limits (compile-time optimized)
-  FR3,        // Franka Research 3 limits (compile-time optimized)
-  Custom,     // User-supplied custom limits from SolverTuning::custom_limits
-  None,       // Skip joint limit checks and clipping entirely
+  Panda = 0,  // Franka Emika Panda / FER
+  FR3,        // Franka Research 3
+  Custom,     // SolverTuning::custom_limits
+  None,       // no wrapping or limit checks: raw joint angles
 };
 
 /**
@@ -77,8 +77,8 @@ constexpr JointLimits kFr3JointLimits = {
     {0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307, 0.0}};
 
 /**
- * @brief Rarely-touched solver parameters, shared by every entry point so the
- * signatures stay uniform. Each solver uses the subset that applies to it:
+ * @brief Optional solver settings, shared by every entry point.  Each solver
+ * uses the subset that applies to it:
  *
  *   q1_sing        every solver
  *   q7_sing        q4, q5, q6 (q7 and swivel parameterise q7 directly)
@@ -100,7 +100,9 @@ struct SolverTuning {
   unsigned int n_fine_search = 3;  // swivel refinement steps, 0..100
 
   LimitPreset limit_preset = LimitPreset::Panda;
+  // Used only under LimitPreset::Custom; must outlive the call.
   const JointLimits* custom_limits = nullptr;
+  // false: wrap joints into the limits' range but keep out-of-limit rows.
   bool check_joint_limits = true;
 };
 
@@ -115,7 +117,7 @@ struct SolverTuning {
  * (row-major).
  * @param q4        joint angle of joint 4 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param tuning    [optional] singularity fallbacks and sweep resolution.
+ * @param tuning    [optional] limits and singularity settings; see SolverTuning.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q4(const std::array<double, 3>& r,
@@ -130,7 +132,7 @@ unsigned int franka_ik_q4(const std::array<double, 3>& r,
  * (row-major).
  * @param q5        joint angle of joint 5 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param tuning    [optional] singularity fallbacks and sweep resolution.
+ * @param tuning    [optional] limits and singularity settings; see SolverTuning.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q5(const std::array<double, 3>& r,
@@ -145,7 +147,7 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
  * (row-major).
  * @param q6        joint angle of joint 6 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param tuning    [optional] singularity fallbacks and sweep resolution.
+ * @param tuning    [optional] limits and singularity settings; see SolverTuning.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q6(const std::array<double, 3>& r,
@@ -160,7 +162,7 @@ unsigned int franka_ik_q6(const std::array<double, 3>& r,
  * (row-major).
  * @param q7        joint angle of joint 7 (radians).
  * @param qsols     std::array to store 8 solutions.
- * @param tuning    [optional] singularity fallbacks and sweep resolution.
+ * @param tuning    [optional] limits and singularity settings; see SolverTuning.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_q7(const std::array<double, 3>& r,
@@ -195,7 +197,7 @@ void franka_ik_q7_sweep(const std::array<double, 3>& r,
                         unsigned int* counts, const SolverTuning& tuning = {});
 
 /**
- * @brief IK with swivel angle as free variable using stereographic SEW.
+ * @brief IK with the swivel angle (stereographic SEW) as free variable.
  *
  * Numerical: sweeps joint 7's range with tuning.n_points samples, then
  * refines each root until the arm's swivel matches theta to 1e-10 rad
@@ -211,7 +213,7 @@ void franka_ik_q7_sweep(const std::array<double, 3>& r,
  * @param theta     swivel angle in radians (stereographic SEW
  * parameterization).
  * @param qsols     std::array to store 8 solutions.
- * @param tuning    [optional] singularity fallbacks and sweep resolution.
+ * @param tuning    [optional] limits and singularity settings; see SolverTuning.
  * @return          number of solutions found.
  */
 unsigned int franka_ik_swivel(const std::array<double, 3>& r,
@@ -300,9 +302,9 @@ unsigned int franka_ik_swivel_nearest(
 // ============================================================================
 // Joint + Jacobian Inverse Kinematics Solvers
 //
-//   output       required; Output::JointsAndJacobian to fill qsols as well as
-//                Jsols, Output::JacobianOnly to skip the joint-angle recovery.
-//                Never defaulted -- under JacobianOnly qsols comes back NaN.
+//   output       Output::JointsAndJacobian fills qsols as well as Jsols;
+//                Output::JacobianOnly skips the joint angles and leaves qsols
+//                NaN.
 //   Jacobian_ee  frame the Jacobian is expressed in: EndEffector, Flange or
 //                Link6. Any other frame returns 0 solutions.
 // ============================================================================
@@ -402,7 +404,7 @@ Eigen::Matrix4d franka_fk(const std::array<double, 7>& q,
  * @param q         joint angles.
  * @param ee        [optional] end-effector frame (defaults to
  * Frame::EndEffector).
- * @return          transpose of J.
+ * @return          transpose of J: one row per joint, angular then linear.
  */
 std::array<std::array<double, 6>, 7> J_from_q(
     const std::array<double, 7>& q, const Frame ee = Frame::EndEffector);
