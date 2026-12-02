@@ -1300,7 +1300,8 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
       -ROE[1] * r_QS_O[0] - ROE[4] * r_QS_O[1] - ROE[7] * r_QS_O[2],
       -ROE[2] * r_QS_O[0] - ROE[5] * r_QS_O[1] - ROE[8] * r_QS_O[2]};
   double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
-  if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
+  // Clamp round-off only: anything larger is a real offset.
+  if (tmp < 0 && -tmp <= TRIG_DOMAIN_TOL * b1 * b1) tmp = 0;
   if (tmp < 0) {
     nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
     for (int i = 0; i < 8; ++i) {
@@ -1328,11 +1329,7 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   array<double, 3> sol2;
   for (auto L : Ls) {
     tmp = (-L * L + a7 * a7 + l_SpQ * l_SpQ) / (2 * a7 * l_SpQ);
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1;
-    else if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
-      tmp = -1;
-    if (tmp * tmp > 1) continue;
+    if (!clamp_trig_roundoff(tmp)) continue;
     alphas[0] = acos(tmp);
     alphas[1] = -acos(tmp);
     for (auto alpha : alphas) {
@@ -1387,27 +1384,19 @@ static unsigned int franka_ik_q6_parallel(const array<double, 3>& r_ES_O,
   return 2 * ind;
 }
 
-NANOGEOFIK_TARGET_CLONES
-unsigned int franka_ik_q6(const array<double, 3>& r,
-                          const array<double, 9>& ROE_in, const double q6,
-                          array<array<double, 7>, 8>& qsols,
-                          const SolverTuning& tuning) {
+// The parallel construction and the closed form, for a pose past the type-2
+// hand-over and a rotation already repaired. Shared by franka_ik_q6() and the
+// near-parallel path (q6_near_parallel()), which runs it with limits off.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline unsigned int franka_ik_q6_assemble(
+    const array<double, 3>& r_ES_O, const array<double, 9>& ROE,
+    const double q6, const double sg1, const double cos_q6,
+    array<array<double, 7>, 8>& qsols, const SolverTuning& tuning,
+    const bool allow_parallel = true) {
   const double q1_sing = tuning.q1_sing;
-  const double q7_sing = tuning.q7_sing;
-  array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
-  array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
-                            r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
-                            r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
-  if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
-      SING_TOL * SING_TOL)
-    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
-  // The rotation is repaired only past the type-2 hand-over, so that the
-  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
-  // See orthonormalized_rotation().
-  array<double, 9> ROE_repaired;
-  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
-  const double sg1 = sin(q6);  // sin(pi-q6)
-  const double cos_q6 = cos(q6);
+  array<double, 3> tmp_v;
   // Wrist nearly parallel to k_E: the closed form below divides by sin(q6),
   // and its cone step subtracts two O(a7/sin(q6)) quantities whose
   // difference is O(sin(q6)), so at |sin(q6)| < SING_TOL it carries only
@@ -1415,7 +1404,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   // quantities and stays exact across this whole sliver, so it goes first.
   // It can fail to assemble for individual poses, though; those fall
   // through to the closed form so coverage never regresses.
-  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
+  if (allow_parallel && sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
     const unsigned int n_parallel =
         franka_ik_q6_parallel(r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, qsols, tuning);
     if (n_parallel > 0) return n_parallel;
@@ -1562,6 +1551,154 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   }
   return 2 * assembled_sols;
+}
+
+// Near the wrist-parallel configurations (q6 near 0 or pi) neither
+// construction is exact. The closed form cancels O(a7/sin(q6)) terms, so its
+// rows drift off the pose by up to ~1e-3 m for |sin(q6)| ~ 1e-7 and ~3e-10 m
+// at the band edge; the parallel construction pins q6 to exactly 0 or pi. In
+// this band every assembled arm is polished by Gauss-Newton on the six free
+// joints with q6 held at the request, and arms that do not converge onto the
+// pose are dropped.
+constexpr double Q6_POLISH_BAND = 3e-3;
+// A polished arm reproduces the pose to this (max abs entry of the pose
+// matrix difference, metres or unitless).
+constexpr double POLISH_ACCEPT_TOL = 1e-12;
+// Stop polishing once the error is down at the floor of franka_fk itself.
+constexpr double POLISH_FLOOR = 4e-15;
+constexpr int POLISH_MAX_ITERATIONS = 6;
+
+// Gauss-Newton on the joints other than q[locked], towards the pose (r, ROE).
+// True if the arm reproduces the pose to POLISH_ACCEPT_TOL.
+static bool polish_locked_arm(array<double, 7>& q, const int locked,
+                              const array<double, 3>& r,
+                              const array<double, 9>& ROE) {
+  for (int iteration = 0;; ++iteration) {
+    for (double v : q)
+      if (!std::isfinite(v)) return false;
+    const Eigen::Matrix4d T = franka_fk(q, Frame::EndEffector);
+    double error = 0.0;
+    Eigen::Matrix<double, 6, 1> e;
+    Eigen::Vector3d omega = Eigen::Vector3d::Zero();
+    for (int i = 0; i < 3; ++i) {
+      e[i] = r[i] - T(i, 3);
+      error = std::max(error, fabs(e[i]));
+      const Eigen::Vector3d target(ROE[i], ROE[3 + i], ROE[6 + i]);
+      omega += T.block<3, 1>(0, i).cross(target);
+      for (int j = 0; j < 3; ++j)
+        error = std::max(error, fabs(T(i, j) - ROE[3 * i + j]));
+    }
+    if (error <= POLISH_FLOOR) return true;
+    if (iteration == POLISH_MAX_ITERATIONS) return error <= POLISH_ACCEPT_TOL;
+    e.tail<3>() = 0.5 * omega;
+    const array<array<double, 6>, 7> Jt = J_from_q(q, Frame::EndEffector);
+    Eigen::Matrix<double, 6, 6> A;
+    for (int joint = 0, column = 0; joint < 7; ++joint) {
+      if (joint == locked) continue;
+      for (int k = 0; k < 3; ++k) {
+        A(k, column) = Jt[joint][3 + k];  // linear
+        A(3 + k, column) = Jt[joint][k];  // angular
+      }
+      ++column;
+    }
+    // At q6 = 0 or pi axes 5 and 7 coincide and A loses rank. Damped normal
+    // equations take (nearly) the minimum-norm step there, which moves q5 and
+    // q7 together, at a fraction of the cost of a rank-revealing solve.
+    Eigen::Matrix<double, 6, 6> AtA = A.transpose() * A;
+    AtA.diagonal().array() += 1e-14 * AtA.diagonal().maxCoeff();
+    const Eigen::Matrix<double, 6, 1> step =
+        AtA.ldlt().solve(A.transpose() * e);
+    for (int joint = 0, column = 0; joint < 7; ++joint) {
+      if (joint == locked) continue;
+      q[joint] += step[column++];
+    }
+  }
+}
+
+// The arms of franka_ik_q6() in the polishing band, raw: no joint limits
+// applied. Returns the row count; rows past it are NaN.
+static NANOGEOFIK_NOINLINE unsigned int q6_near_parallel(
+    const array<double, 3>& r_ES_O, const array<double, 9>& ROE,
+    const double q6, const double sg1, const double cos_q6,
+    array<array<double, 7>, 8>& rows, const SolverTuning& tuning) {
+  SolverTuning unchecked = tuning;
+  unchecked.limit_preset = LimitPreset::None;
+  unchecked.custom_limits = nullptr;
+  // Seeds: whatever franka_ik_q6_assemble() picks (the parallel
+  // construction inside the sliver) and, inside the sliver, the closed form
+  // too, since each can lose arms the other finds there.
+  array<array<double, 7>, 16> seeds;
+  array<array<double, 7>, 8> assembled;
+  unsigned int n_seeds =
+      franka_ik_q6_assemble(r_ES_O, ROE, q6, sg1, cos_q6, assembled, unchecked);
+  for (unsigned int k = 0; k < n_seeds; ++k) seeds[k] = assembled[k];
+  if (sg1 != 0.0 && sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
+    const unsigned int n_closed = franka_ik_q6_assemble(
+        r_ES_O, ROE, q6, sg1, cos_q6, assembled, unchecked, false);
+    for (unsigned int k = 0; k < n_closed; ++k)
+      seeds[n_seeds + k] = assembled[k];
+    n_seeds += n_closed;
+  }
+  const array<double, 3> r = {r_ES_O[0], r_ES_O[1], r_ES_O[2] + d1};
+  unsigned int n = 0;
+  // Odd rows are the shoulder flips of the even ones: polish each arm once.
+  for (unsigned int k = 0; k < n_seeds && n < 8; k += 2) {
+    array<double, 7> q = seeds[k];
+    q[5] = q6;
+    if (!polish_locked_arm(q, 5, r, ROE)) continue;
+    // At a shoulder singularity only q1 + q3 is determined, and the polish
+    // step moves both: restore the q1_sing convention.
+    if (fabs(sin(q[1])) <= SHOULDER_SING_TOL) {
+      q[2] += q[0] - tuning.q1_sing;
+      q[0] = tuning.q1_sing;
+    }
+    for (const int j : {0, 2}) q[j] = remainder(q[j], TWO_PI);
+    bool duplicate = false;
+    for (unsigned int m = 0; m < n && !duplicate; m += 2) {
+      double difference = 0.0;
+      for (int j = 0; j < 7; ++j)
+        difference =
+            std::max(difference, fabs(remainder(q[j] - rows[m][j], TWO_PI)));
+      duplicate = difference < 1e-9;
+    }
+    if (duplicate) continue;
+    rows[n] = q;
+    const array<double, 3> flipped = q_from_flipped_shoulder(
+        array<double, 6>{q[0], q[1], q[2], q[3], q[4], q[5]});
+    rows[n + 1] = {flipped[0], flipped[1], flipped[2], q[3], q[4], q[5], q[6]};
+    n += 2;
+  }
+  for (unsigned int k = n; k < 8; ++k) fill(rows[k].begin(), rows[k].end(), NAN);
+  return n;
+}
+
+NANOGEOFIK_TARGET_CLONES
+unsigned int franka_ik_q6(const array<double, 3>& r,
+                          const array<double, 9>& ROE_in, const double q6,
+                          array<array<double, 7>, 8>& qsols,
+                          const SolverTuning& tuning) {
+  const double q7_sing = tuning.q7_sing;
+  array<double, 3> r_ES_O = {r[0], r[1], r[2] - d1};
+  array<double, 3> tmp_v = {r_ES_O[1] * ROE_in[8] - r_ES_O[2] * ROE_in[5],
+                            r_ES_O[2] * ROE_in[2] - r_ES_O[0] * ROE_in[8],
+                            r_ES_O[0] * ROE_in[5] - r_ES_O[1] * ROE_in[2]};
+  if (tmp_v[0] * tmp_v[0] + tmp_v[1] * tmp_v[1] + tmp_v[2] * tmp_v[2] <
+      SING_TOL * SING_TOL)
+    return franka_ik_q7(r, ROE_in, q7_sing, qsols, tuning);
+  // The rotation is repaired only past the type-2 hand-over, so that the
+  // hand-over returns exactly what franka_ik_q7() does for the caller's input.
+  // See orthonormalized_rotation().
+  array<double, 9> ROE_repaired;
+  const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
+  const double sg1 = sin(q6);  // sin(pi-q6)
+  const double cos_q6 = cos(q6);
+  if (fabs(sg1) < Q6_POLISH_BAND) {
+    const unsigned int n = q6_near_parallel(r_ES_O, ROE, q6, sg1, cos_q6,
+                                            qsols, tuning);
+    for (unsigned int k = 0; k < n; ++k) check_limits(qsols[k], 7, tuning);
+    return n;
+  }
+  return franka_ik_q6_assemble(r_ES_O, ROE, q6, sg1, cos_q6, qsols, tuning);
 }
 
 // ============================================================================
@@ -4033,123 +4170,6 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   return 2 * ind;
 }
 
-static unsigned int franka_J_ik_q6_parallel(
-    const array<double, 3>& r, const array<double, 3>& r_ES_O,
-    const array<double, 9>& ROE, const int sgn,
-    array<array<array<double, 6>, 7>, 8>& Jsols,
-    array<array<double, 7>, 8>& qsols, const bool joint_angles,
-    const Frame Jacobian_ee, const SolverTuning& tuning) {
-  const double q1_sing = tuning.q1_sing;
-  // The wrist-parallel case of franka_J_ik_q6() (sin(q6) ~ 0), with
-  // sgn = sign(cos(q6)).  Q is a frame parallel to E with its origin at Q
-  // (E' in the paper).
-  array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
-  array<double, 3> r_QS_O = {r_ES_O[0] + (-dE + sgn * d5) * s7[0],
-                             r_ES_O[1] + (-dE + sgn * d5) * s7[1],
-                             r_ES_O[2] + (-dE + sgn * d5) * s7[2]};
-  array<double, 3> r_SQ_Q = {
-      -ROE[0] * r_QS_O[0] - ROE[3] * r_QS_O[1] - ROE[6] * r_QS_O[2],
-      -ROE[1] * r_QS_O[0] - ROE[4] * r_QS_O[1] - ROE[7] * r_QS_O[2],
-      -ROE[2] * r_QS_O[0] - ROE[5] * r_QS_O[1] - ROE[8] * r_QS_O[2]};
-  double tmp = b1 * b1 - r_SQ_Q[2] * r_SQ_Q[2];
-  if (tmp * tmp < SING_TOL * SING_TOL) tmp = 0;
-  if (tmp < 0) {
-    nanogeofik_log() << "ERROR: unable to assemble kinematic chain";
-    for (int i = 0; i < 8; ++i) {
-      fill(qsols[i].begin(), qsols[i].end(), NAN);
-      for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
-    }
-    return 0;
-  }
-  double lp = sqrt(tmp);
-  array<double, 3> r_SpQ_Q = {r_SQ_Q[0], r_SQ_Q[1], 0};
-  double l_SpQ = sqrt(r_SQ_Q[0] * r_SQ_Q[0] + r_SQ_Q[1] * r_SQ_Q[1]);
-  double alphas[2], Ls[2];
-  double q7;
-  Ls[0] = a5 + lp, Ls[1] = a5 - lp;
-  array<double, 3> tmp_v, r_O6pQ_Q, i_4_Q, r_O4Q_Q, s6_Q, r_O6Q_Q, s4_Q, s3_Q,
-      s2, s3, s4, s5, s6, r4, r6;
-  Eigen::Matrix<double, 3, 4> partial_J_Q, partial_J_O;
-  Eigen::Matrix<double, 3, 2> rs;
-  Eigen::Matrix3d ROQ;
-  ROQ << ROE[0], ROE[1], ROE[2], ROE[3], ROE[4], ROE[5], ROE[6], ROE[7], ROE[8];
-  const array<double, 3> k{{0, 0, 1}};
-  array<double, 3> s5_Q{{0, 0, -1.0 * sgn}};
-  int tmp_sgn;
-  unsigned int ind = 0;
-  array<double, 6> sol1;
-  array<double, 3> sol2;
-  for (auto L : Ls) {
-    tmp = (-L * L + a7 * a7 + l_SpQ * l_SpQ) / (2 * a7 * l_SpQ);
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1;
-    else if ((tmp + 1) * (tmp + 1) < SING_TOL * SING_TOL)
-      tmp = -1;
-    if (tmp * tmp > 1) continue;
-    alphas[0] = acos(tmp);
-    alphas[1] = -acos(tmp);
-    for (auto alpha : alphas) {
-      rotate_by_axis_angle(k, alpha, r_SpQ_Q, r_O6pQ_Q);
-      r_O6pQ_Q = {a7 * r_O6pQ_Q[0] / l_SpQ, a7 * r_O6pQ_Q[1] / l_SpQ,
-                  a7 * r_O6pQ_Q[2] / l_SpQ};
-      i_4_Q = {r_SpQ_Q[0] - r_O6pQ_Q[0], r_SpQ_Q[1] - r_O6pQ_Q[1],
-               r_SpQ_Q[2] - r_O6pQ_Q[2]};
-      tmp = Norm(i_4_Q);
-      tmp_sgn = L < 0 ? -1 : 1;
-      i_4_Q = {tmp_sgn * i_4_Q[0] / tmp, tmp_sgn * i_4_Q[1] / tmp,
-               tmp_sgn * i_4_Q[2] / tmp};
-      r_O4Q_Q = {r_O6pQ_Q[0] + a5 * i_4_Q[0], r_O6pQ_Q[1] + a5 * i_4_Q[1],
-                 r_O6pQ_Q[2] + a5 * i_4_Q[2]};
-      Cross_(r_O6pQ_Q, k, s6_Q);
-      s6_Q = {s6_Q[0] / a7, s6_Q[1] / a7, s6_Q[2] / a7};
-      r_O6Q_Q = {r_O6pQ_Q[0], r_O6pQ_Q[1], r_O6pQ_Q[2] - sgn * d5};
-      rs << r_O4Q_Q[0], r_O6Q_Q[0], r_O4Q_Q[1], r_O6Q_Q[1], r_O4Q_Q[2],
-          r_O6Q_Q[2];
-      rs = ROQ * rs;  // r_O4Q_O, r_O6Q_O
-      r4 = {rs(0, 0) + r_QS_O[0], rs(1, 0) + r_QS_O[1], rs(2, 0) + r_QS_O[2]};
-      r6 = {rs(0, 1) + r_QS_O[0], rs(1, 1) + r_QS_O[1], rs(2, 1) + r_QS_O[2]};
-      Cross_(i_4_Q, s5_Q, s4_Q);
-      tmp_v = {r_O4Q_Q[0] - r_SQ_Q[0], r_O4Q_Q[1] - r_SQ_Q[1],
-               r_O4Q_Q[2] - r_SQ_Q[2]};
-      rotate_by_sin_cos(s4_Q, sin_beta1, cos_beta1, tmp_v, s3_Q);
-      tmp = Norm(s3_Q);
-      partial_J_Q << s3_Q[0] / tmp, s4_Q[0], s5_Q[0], s6_Q[0], s3_Q[1] / tmp,
-          s4_Q[1], s5_Q[1], s6_Q[1], s3_Q[2] / tmp, s4_Q[2], s5_Q[2], s6_Q[2];
-      partial_J_O = ROQ * partial_J_Q;
-      s3 = {partial_J_O(0, 0), partial_J_O(1, 0), partial_J_O(2, 0)};
-      s4 = {partial_J_O(0, 1), partial_J_O(1, 1), partial_J_O(2, 1)};
-      s5 = {partial_J_O(0, 2), partial_J_O(1, 2), partial_J_O(2, 2)};
-      s6 = {partial_J_O(0, 3), partial_J_O(1, 3), partial_J_O(2, 3)};
-      q7 = nanogeofik_atan::atan2(r_O6pQ_Q[1], -r_O6pQ_Q[0]) + PI / 4;
-      tmp = s3[1] * s3[1] + s3[0] * s3[0];
-      if (tmp > SHOULDER_SING_TOL * SHOULDER_SING_TOL)
-        s2 = shoulder_axis_from_s3(s3, tmp);
-      else
-        s2 = shoulder_axis_from_q1(q1_sing);
-      save_J_sol(s2, s3, s4, s5, s6, s7, r4, r6, r, Jsols, ind, Jacobian_ee);
-      if (joint_angles) {
-        sol1 = q_from_axes(s2, s3, s4, s5, s6, s7);
-        sol2 = q_from_flipped_shoulder(sol1);
-        qsols[2 * ind] = {sol1[0], sol1[1], sol1[2], sol1[3],
-                          sol1[4], sol1[5], q7};
-        check_limits(qsols[2 * ind], 7, tuning);
-        qsols[2 * ind + 1] = {sol2[0],           sol2[1],
-                              sol2[2],           qsols[2 * ind][3],
-                              qsols[2 * ind][4], qsols[2 * ind][5],
-                              qsols[2 * ind][6]};
-        check_limits(qsols[2 * ind + 1], 3, tuning);
-      }
-      ind++;
-    }
-  }
-  for (int i = 2 * ind; i < 8; ++i) {
-    for (auto& row : Jsols[i]) fill(row.begin(), row.end(), NAN);
-  }
-  for (int i = joint_angles ? 2 * ind : 0; i < 8; i++)
-    fill(qsols[i].begin(), qsols[i].end(), NAN);
-  return 2 * ind;
-}
-
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_J_ik_q6(const array<double, 3>& r,
                             const array<double, 9>& ROE_in, const double q6,
@@ -4175,14 +4195,29 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
-  // Parallel branch first in the near-parallel sliver (see franka_ik_q6):
-  // it is exact there, and only falls through to the closed form when it
-  // cannot assemble.
-  if (sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
-    const unsigned int n_parallel =
-        franka_J_ik_q6_parallel(r, r_ES_O, ROE, cos_q6 >= 0 ? 1 : -1, Jsols,
-                                qsols, joint_angles, Jacobian_ee, tuning);
-    if (n_parallel > 0) return n_parallel;
+  // Near parallel, polish the arms (see q6_near_parallel()) and take the
+  // Jacobians of the polished arms.
+  if (fabs(sg1) < Q6_POLISH_BAND) {
+    array<array<double, 7>, 8> rows;
+    const unsigned int n =
+        q6_near_parallel(r_ES_O, ROE, q6, sg1, cos_q6, rows, tuning);
+    for (unsigned int k = 0; k < 8; ++k) {
+      if (k < n && k % 2 == 0) {
+        Jsols[k] = J_from_q(rows[k], Jacobian_ee);
+      } else if (k < n) {
+        // The shoulder flip negates the joint-2 screw; see save_J_sol().
+        Jsols[k] = Jsols[k - 1];
+        for (double& v : Jsols[k][1]) v = -v;
+      } else {
+        for (auto& row : Jsols[k]) fill(row.begin(), row.end(), NAN);
+      }
+      qsols[k] = rows[k];
+      if (k < n && joint_angles)
+        check_limits(qsols[k], 7, tuning);
+      else if (!joint_angles)
+        fill(qsols[k].begin(), qsols[k].end(), NAN);
+    }
+    return n;
   }
   // NON-PARALLEL CASE:
   array<double, 3> s7 = {ROE[2], ROE[5], ROE[8]};
