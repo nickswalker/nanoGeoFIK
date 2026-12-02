@@ -443,11 +443,10 @@ constexpr double MAX_REDUNDANCY_PARAMETER = 1e9;
 
 static bool valid_ik_input(const array<double, 3>& r,
                            const array<double, 9>& R, const double parameter) {
-  // Zero unless some value is infinite or NaN; one test instead of twelve.
-  double probe = 0.0;
-  for (double v : r) probe += v * 0.0;
-  for (double v : R) probe += v * 0.0;
-  if (probe != 0.0) return false;
+  for (double v : r)
+    if (!std::isfinite(v)) return false;
+  for (double v : R)
+    if (!std::isfinite(v)) return false;
   if (!(fabs(parameter) <= MAX_REDUNDANCY_PARAMETER)) return false;
   const double det = R[0] * (R[4] * R[8] - R[5] * R[7]) -
                      R[1] * (R[3] * R[8] - R[5] * R[6]) +
@@ -936,10 +935,32 @@ static unsigned int ee_number(const Frame ee) {
   return 9;
 }
 
-static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle);
-static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
-                                         const double angle, const int sign);
-array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
+// Evaluate independent joints together so the short-angle kernels vectorize.
+template <size_t N, bool fast>
+struct JointTrig {
+  array<double, N> s, c;
+
+  explicit JointTrig(const array<double, 7>& q) {
+    bool small = fast;
+    if constexpr (fast)
+      for (size_t j = 0; j < N; ++j) small &= fabs(q[j]) <= 6.0;
+    if (small) {
+      for (size_t j = 0; j < N; ++j)
+        nanogeofik_sincos::sincos(q[j], s[j], c[j]);
+    } else {
+      for (size_t j = 0; j < N; ++j) {
+        s[j] = sin(q[j]);
+        c[j] = cos(q[j]);
+      }
+    }
+  }
+};
+
+static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation, double c,
+                                         double s, int sign);
+template <bool fast>
+static array<array<double, 6>, 7> chain_J_from_q(const array<double, 7>& q,
+                                                 const Frame ee) {
   // returns J^T for a given vector of joint angles, q. The end-effector frame
   // is ee OUTPUT: J^T \in R^(7,6): array<array<double,6>,7> INPUT: q \in R^7:
   // array<double,7>
@@ -964,29 +985,34 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
     origins.col(j) = pos;
   };
 
-  post_rotate_z(R, q[0]);  // segment 0 -> frame 1
+  const JointTrig<6, fast> trig(q);
+  R << trig.c[0], -trig.s[0], 0, trig.s[0], trig.c[0], 0, 0, 0,
+      1;  // segment 0 -> frame 1
   snapshot(0);
-  post_rotate_quarter_x_then_z(R, q[1], -1);  // segment 1 -> frame 2
+  post_rotate_quarter_x_then_z(R, trig.c[1], trig.s[1],
+                               -1);  // segment 1 -> frame 2
   snapshot(1);
   pos -= d3 * R.col(1);
-  post_rotate_quarter_x_then_z(R, q[2], 1);  // segment 2 -> frame 3
+  post_rotate_quarter_x_then_z(R, trig.c[2], trig.s[2],
+                               1);  // segment 2 -> frame 3
   snapshot(2);
   pos += a4 * R.col(0);
-  post_rotate_quarter_x_then_z(R, q[3], 1);  // segment 3 -> frame 4
+  post_rotate_quarter_x_then_z(R, trig.c[3], trig.s[3],
+                               1);  // segment 3 -> frame 4
   snapshot(3);
   pos += -a5 * R.col(0) + d5 * R.col(1);
-  post_rotate_quarter_x_then_z(R, q[4], -1);  // segment 4 -> frame 5
+  post_rotate_quarter_x_then_z(R, trig.c[4], trig.s[4],
+                               -1);  // segment 4 -> frame 5
   snapshot(4);
-  post_rotate_quarter_x_then_z(R, q[5], 1);  // segment 5 -> frame 6
+  post_rotate_quarter_x_then_z(R, trig.c[5], trig.s[5],
+                               1);  // segment 5 -> frame 6
   snapshot(5);
   pos += a7 * R.col(0);
-  post_rotate_quarter_x_then_z(R, q[6], 1);  // segment 6 -> frame 7
-  snapshot(6);
-  if (een >= 8) pos += 0.107 * R.col(2);  // segment 7 (frame 8 / F)
-  if (een >= 9) {                         // segment 8 (E)
-    pos += 0.1034 * R.col(2);
-    post_rotate_z(R, -PI / 4);
-  }
+  // Joint 7 rotates about its own axis and does not move the TCP origin.
+  axes.col(6) = -R.col(1);
+  origins.col(6) = pos;
+  if (een >= 8) pos += 0.107 * axes.col(6);
+  if (een >= 9) pos += 0.1034 * axes.col(6);
 
   // The moments are taken about the origin of frame ee.  Past link 7 that is
   // pos; for Link1 .. Link7 it is the origin snapshotted as that frame was
@@ -996,11 +1022,19 @@ array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
   array<array<double, 6>, 7> Jarr;
   for (unsigned int i = 0; i < cols; i++) {
     const Eigen::Vector3d s = axes.col(i);
-    const Eigen::Vector3d m = origins.col(i).cross(s) + (-ee_origin).cross(s);
+    Eigen::Vector3d m;
+    if constexpr (fast)
+      m = (origins.col(i) - ee_origin).cross(s);
+    else
+      m = origins.col(i).cross(s) + (-ee_origin).cross(s);
     Jarr[i] = {s[0], s[1], s[2], m[0], m[1], m[2]};
   }
   for (int i = cols; i < 7; i++) Jarr[i] = {0, 0, 0, 0, 0, 0};
   return Jarr;
+}
+
+array<array<double, 6>, 7> J_from_q(const array<double, 7>& q, const Frame ee) {
+  return chain_J_from_q<true>(q, ee);
 }
 
 static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle) {
@@ -1013,9 +1047,8 @@ static void post_rotate_z(Eigen::Matrix3d& rotation, const double angle) {
 }
 
 static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
-                                         const double angle, const int sign) {
-  const double c = cos(angle);
-  const double s = sin(angle);
+                                         const double c, const double s,
+                                         const int sign) {
   const Eigen::Vector3d x = rotation.col(0);
   const Eigen::Vector3d y = rotation.col(1);
   const Eigen::Vector3d z = rotation.col(2);
@@ -1030,6 +1063,12 @@ static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
   }
 }
 
+static void post_rotate_quarter_x_then_z(Eigen::Matrix3d& rotation,
+                                         const double angle, const int sign) {
+  post_rotate_quarter_x_then_z(rotation, cos(angle), sin(angle), sign);
+}
+
+template <bool fast>
 static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
   // The adjacent transforms consist only of z joint rotations and fixed +/-pi/2
   // x rotations. Propagating the three rotation columns directly avoids
@@ -1037,17 +1076,18 @@ static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
   // multiplications.
   Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
   Eigen::Vector3d position(0.0, 0.0, d1);
-  post_rotate_z(rotation, q[0]);
-  post_rotate_quarter_x_then_z(rotation, q[1], -1);
+  const JointTrig<7, fast> trig(q);
+  rotation << trig.c[0], -trig.s[0], 0, trig.s[0], trig.c[0], 0, 0, 0, 1;
+  post_rotate_quarter_x_then_z(rotation, trig.c[1], trig.s[1], -1);
   position -= d3 * rotation.col(1);
-  post_rotate_quarter_x_then_z(rotation, q[2], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[2], trig.s[2], 1);
   position += a4 * rotation.col(0);
-  post_rotate_quarter_x_then_z(rotation, q[3], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[3], trig.s[3], 1);
   position += -a5 * rotation.col(0) + d5 * rotation.col(1);
-  post_rotate_quarter_x_then_z(rotation, q[4], -1);
-  post_rotate_quarter_x_then_z(rotation, q[5], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[4], trig.s[4], -1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[5], trig.s[5], 1);
   position += a7 * rotation.col(0);
-  post_rotate_quarter_x_then_z(rotation, q[6], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[6], trig.s[6], 1);
   position += 0.107 * rotation.col(2);
 
   Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
@@ -1056,27 +1096,37 @@ static Eigen::Matrix4d franka_flange_fk(const array<double, 7>& q) {
   return transform;
 }
 
+template <bool fast>
+static Eigen::Matrix4d tcp_fk(const array<double, 7>& q) {
+  Eigen::Matrix4d transform = franka_flange_fk<fast>(q);
+  Eigen::Matrix3d rotation = transform.block<3, 3>(0, 0);
+  transform.block<3, 1>(0, 3) += 0.1034 * rotation.col(2);
+  post_rotate_z(rotation, -PI / 4);
+  transform.block<3, 3>(0, 0) = rotation;
+  return transform;
+}
+
 Eigen::Matrix4d franka_fk(const array<double, 7>& q, const Frame ee) {
-  // Forward kinematics function
-  // INPUT: joint angles q, and end effector name ee
-  // OUTPUT: TOee is the transformation matrix of frame ee w.r.t. frame O
-  if (ee == Frame::Flange) return franka_flange_fk(q);
-  if (ee == Frame::EndEffector) {
-    Eigen::Matrix4d transform = franka_flange_fk(q);
-    Eigen::Matrix3d rotation = transform.block<3, 3>(0, 0);
-    transform.block<3, 1>(0, 3) += 0.1034 * rotation.col(2);
-    post_rotate_z(rotation, -PI / 4);
-    transform.block<3, 3>(0, 0) = rotation;
-    return transform;
-  }
+  if (ee == Frame::Flange) return franka_flange_fk<true>(q);
+  if (ee == Frame::EndEffector) return tcp_fk<true>(q);
 
   const unsigned int een = ee_number(ee);
   if (een == 9) return franka_fk(q, Frame::EndEffector);
   // Intermediate links need only the prefix of the chain. Propagate rotation
   // columns, as in the flange path, without constructing homogeneous factors.
-  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  if (een == 1) {
+    Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+    Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+    post_rotate_z(rotation, q[0]);
+    transform.block<3, 3>(0, 0) = rotation;
+    transform(2, 3) = d1;
+    return transform;
+  }
+  // The joints' sines and cosines together, as in the flange path.
+  const JointTrig<7, true> trig(q);
+  Eigen::Matrix3d rotation;
+  rotation << trig.c[0], -trig.s[0], 0, trig.s[0], trig.c[0], 0, 0, 0, 1;
   Eigen::Vector3d position(0.0, 0.0, d1);
-  post_rotate_z(rotation, q[0]);
   for (unsigned int joint = 1; joint < een; ++joint) {
     switch (joint) {
       case 2: position -= d3 * rotation.col(1); break;
@@ -1084,7 +1134,7 @@ Eigen::Matrix4d franka_fk(const array<double, 7>& q, const Frame ee) {
       case 4: position += -a5 * rotation.col(0) + d5 * rotation.col(1); break;
       case 6: position += a7 * rotation.col(0); break;
     }
-    post_rotate_quarter_x_then_z(rotation, q[joint],
+    post_rotate_quarter_x_then_z(rotation, trig.c[joint], trig.s[joint],
                                  joint == 1 || joint == 4 ? -1 : 1);
   }
   Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
@@ -1489,10 +1539,10 @@ static inline unsigned int franka_ik_q6_assemble(
   double Cz = -(ROE[2] * r_PS_O[0] + ROE[5] * r_PS_O[1] + ROE[8] * r_PS_O[2]);
   double c = sqrt(a5 * a5 + (lC + d5) * (lC + d5));
   double tmp = (-b1 * b1 + lP * lP + c * c) / (2 * lP * c);
-  if (tmp > 1.0) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1.0;
-    else {
+  // Round-off only: a looser clamp assembled poses micrometres out of reach
+  // into rows that miss them by as much.
+  if (!clamp_trig_roundoff(tmp)) {
+    {
       NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -1640,7 +1690,9 @@ static bool polish_locked_arm(array<double, 7>& q, const int locked,
   for (int iteration = 0;; ++iteration) {
     for (double v : q)
       if (!std::isfinite(v)) return false;
-    const Eigen::Matrix4d T = franka_fk(q, Frame::EndEffector);
+    // Keep the scalar chain arithmetic during polishing. Near a singularity
+    // one ulp of pose residual can move a free joint by many more ulps.
+    const Eigen::Matrix4d T = tcp_fk<false>(q);
     double error = 0.0;
     Eigen::Matrix<double, 6, 1> e;
     Eigen::Vector3d omega = Eigen::Vector3d::Zero();
@@ -1655,7 +1707,8 @@ static bool polish_locked_arm(array<double, 7>& q, const int locked,
     if (error <= POLISH_FLOOR) return true;
     if (iteration == POLISH_MAX_ITERATIONS) return error <= POLISH_ACCEPT_TOL;
     e.tail<3>() = 0.5 * omega;
-    const array<array<double, 6>, 7> Jt = J_from_q(q, Frame::EndEffector);
+    const array<array<double, 6>, 7> Jt =
+        chain_J_from_q<false>(q, Frame::EndEffector);
     Eigen::Matrix<double, 6, 6> A;
     for (int joint = 0, column = 0; joint < 7; ++joint) {
       if (joint == locked) continue;
@@ -4474,6 +4527,9 @@ constexpr int SWIVEL_REFINE_ITERATIONS = 60;
 // steps holds a jump rather than a root.
 constexpr int kSwivelJumpIterations = 4;
 constexpr double kSwivelJumpError = 0.25;
+// Bisections a bracket far from theta at both ends gets before it is taken
+// for a jump: they narrow it 64-fold.
+constexpr int kSwivelJumpBisections = 6;
 // Located roots kept for selection; more than any pose has shown.
 constexpr int SWIVEL_MAX_CANDIDATES = 16;
 
@@ -4514,8 +4570,20 @@ class SwivelRootFinder {
     // round-off can leave the last step farther than an earlier one.
     double best_x = fabs(e_lo) <= fabs(e_hi) ? x_lo : x_hi;
     double best_e = std::min(fabs(e_lo), fabs(e_hi));
+    // The ends' errors as measured; e_lo and e_hi may have been scaled.
+    double f_lo = e_lo, f_hi = e_hi;
+    int bisections = 0;
     for (int it = 0; it < SWIVEL_REFINE_ITERATIONS; ++it) {
-      const double x = (x_lo * e_hi - x_hi * e_lo) / (e_hi - e_lo);
+      // Still far from theta at both ends: either a jump of the swivel (see
+      // swivel_rows()) or a crossing too steep for regula falsi.  Bisect:
+      // across a crossing an end soon comes near theta, across a jump
+      // neither does.
+      const bool far = it >= kSwivelJumpIterations &&
+                       fabs(f_lo) > kSwivelJumpError &&
+                       fabs(f_hi) > kSwivelJumpError;
+      if (far && bisections++ == kSwivelJumpBisections) return;
+      const double x = far ? 0.5 * (x_lo + x_hi)
+                           : (x_lo * e_hi - x_hi * e_lo) / (e_hi - e_lo);
       if (!(x_lo < x && x < x_hi)) break;
       const double e = error(x, branch, nullptr, period);
       if (!std::isfinite(e)) return;
@@ -4524,21 +4592,22 @@ class SwivelRootFinder {
         best_e = fabs(e);
       }
       if (fabs(e) <= SWIVEL_ROOT_TOL) break;
-      // Still far from theta on both sides: a jump of the swivel (see
-      // swivel_rows()), not a root.
-      if (it >= kSwivelJumpIterations && fabs(e_lo) > kSwivelJumpError &&
-          fabs(e_hi) > kSwivelJumpError)
-        return;
       if ((e < 0.0) == (e_lo < 0.0)) {
-        if (side == -1) e_hi *= anderson_bjorck(e, e_lo);
+        if (side == -1 && !far) e_hi *= anderson_bjorck(e, e_lo);
         x_lo = x;
-        e_lo = e;
+        e_lo = f_lo = e;
         side = -1;
       } else {
-        if (side == 1) e_lo *= anderson_bjorck(e, e_hi);
+        if (side == 1 && !far) e_lo *= anderson_bjorck(e, e_hi);
         x_hi = x;
-        e_hi = e;
+        e_hi = f_hi = e;
         side = 1;
+      }
+      // A bisection restarts regula falsi from the measured errors.
+      if (far) {
+        e_lo = f_lo;
+        e_hi = f_hi;
+        side = 0;
       }
     }
     add(best_x, branch);
@@ -5190,21 +5259,21 @@ double franka_swivel(const array<double, 7>& q) {
   // swivel angle for a configuration q using stereographic SEW parameterization
   // Only the elbow origin, wrist origin, and elbow axis enter SEW. Joint 7
   // rotates about the wrist origin and cannot change the angle.
-  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  const JointTrig<6, true> trig(q);
+  Eigen::Matrix3d rotation;
+  rotation << trig.c[0], -trig.s[0], 0, trig.s[0], trig.c[0], 0, 0, 0, 1;
   Eigen::Vector3d position = Eigen::Vector3d::Zero();
-  post_rotate_z(rotation, q[0]);
-  post_rotate_quarter_x_then_z(rotation, q[1], -1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[1], trig.s[1], -1);
   position -= d3 * rotation.col(1);
-  post_rotate_quarter_x_then_z(rotation, q[2], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[2], trig.s[2], 1);
   position += a4 * rotation.col(0);
   const array<double, 3> r4 = {position[0], position[1], position[2]};
   const array<double, 3> s4 = {-rotation(0, 1), -rotation(1, 1),
                               -rotation(2, 1)};
-  post_rotate_quarter_x_then_z(rotation, q[3], 1);
+  post_rotate_quarter_x_then_z(rotation, trig.c[3], trig.s[3], 1);
   position += -a5 * rotation.col(0) + d5 * rotation.col(1);
-  post_rotate_quarter_x_then_z(rotation, q[4], -1);
-  position += a7 * (cos(q[5]) * rotation.col(0) +
-                    sin(q[5]) * rotation.col(2));
+  post_rotate_quarter_x_then_z(rotation, trig.c[4], trig.s[4], -1);
+  position += a7 * (trig.c[5] * rotation.col(0) + trig.s[5] * rotation.col(2));
   array<double, 3> r7 = {position[0], position[1], position[2]};
   double tmp = Norm(r7);
   if (tmp < SING_TOL) {
@@ -5553,10 +5622,10 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   double Cz = -(ROE[2] * r_PS_O[0] + ROE[5] * r_PS_O[1] + ROE[8] * r_PS_O[2]);
   double c = sqrt(a5 * a5 + (lC + d5) * (lC + d5));
   double tmp = (-b1 * b1 + lP * lP + c * c) / (2 * lP * c);
-  if (tmp > 1.0) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1.0;
-    else {
+  // Round-off only: a looser clamp assembled poses micrometres out of reach
+  // into rows that miss them by as much.
+  if (!clamp_trig_roundoff(tmp)) {
+    {
       NANOGEOFIK_LOG("ERROR: unable to assemble kinematic chain");
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -5850,9 +5919,11 @@ SwivelPlan franka_plan_swivel(const array<double, 3>& r,
                               const SolverTuning& tuning) {
   auto impl = std::make_shared<SwivelPlan::Impl>();
   SolverTuning kept = tuning;
-  if (kept.custom_limits) {
+  if (kept.limit_preset == LimitPreset::Custom && kept.custom_limits) {
     impl->custom_limits = *kept.custom_limits;
     kept.custom_limits = &impl->custom_limits;
+  } else {
+    kept.custom_limits = nullptr;
   }
   if (!valid_ik_input(r, ROE, 0.0)) {
     NANOGEOFIK_LOG("ERROR: invalid input");
@@ -5964,10 +6035,16 @@ static unsigned int swivel_keep_nearest(const array<array<double, 7>, 16>& all,
       if (d < distance[a]) distance[a] = d;  // false for a NaN row
     }
   }
-  std::stable_sort(order, order + arms,
-                   [&](const unsigned a, const unsigned b) {
-                     return distance[a] < distance[b];
-                   });
+  // At most eight arms. Preserve their order on ties without allocating.
+  for (unsigned i = 1; i < arms; ++i) {
+    const unsigned arm = order[i];
+    unsigned j = i;
+    while (j > 0 && distance[arm] < distance[order[j - 1]]) {
+      order[j] = order[j - 1];
+      --j;
+    }
+    order[j] = arm;
+  }
   const unsigned int kept = arms < 4 ? arms : 4;
   for (unsigned int a = 0; a < kept; ++a) {
     qsols[2 * a] = all[2 * order[a]];
