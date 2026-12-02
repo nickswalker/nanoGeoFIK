@@ -1172,7 +1172,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
   double lp2 = lo2 - r_O7S_E[2] * r_O7S_E[2];
   // fixed triangle condition
   if (lp2 < 0) {
-    if (lp2 * lp2 < SING_TOL * SING_TOL)
+    if (-lp2 <= TRIG_DOMAIN_TOL * lo2)
       lp2 = 0;
     else {
       nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
@@ -1196,10 +1196,8 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
   const double phi = nanogeofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
   double tmp = (Lp2 + a7 * a7 - lp2) / (2 * sqrt_Lp2 * a7);
   // fixed condition
-  if (tmp > 1.0) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1.0;
-    else {
+  if (!clamp_trig_roundoff(tmp)) {
+    {
       nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -1243,7 +1241,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
     ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
     rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
     tmp = -rz * cg2 / (ry * sg2);
-    if (tmp * tmp > 1) continue;
+    if (!clamp_trig_roundoff(tmp)) continue;
     const double sin_gamma = tmp;
     const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
     for (int gamma_branch = 0; gamma_branch < 2; ++gamma_branch) {
@@ -1253,7 +1251,7 @@ unsigned int franka_ik_q4(const array<double, 3>& r,
             i_C_O[1] * tmp_v[0] + j_C_O[1] * tmp_v[1] + k_C_O[1] * tmp_v[2],
             i_C_O[2] * tmp_v[0] + j_C_O[2] * tmp_v[1] + k_C_O[2] * tmp_v[2]};
       Cross_(s5, r6, s4);
-      const double inverse_s4_norm = 1.0 / (r6_norm * fabs(sg2));
+      const double inverse_s4_norm = 1.0 / (r6_norm * sg2);
       s4 = {s4[0] * inverse_s4_norm, s4[1] * inverse_s4_norm,
             s4[2] * inverse_s4_norm};
       Cross_(s5, s4, r4);
@@ -3905,7 +3903,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   double lo2 = b1 * b1 + b2 * b2 - 2 * b1 * b2 * cos_alpha;
   double lp2 = lo2 - r_O7S_E[2] * r_O7S_E[2];
   if (lp2 < 0) {
-    if (lp2 * lp2 < SING_TOL * SING_TOL)
+    if (-lp2 <= TRIG_DOMAIN_TOL * lo2)
       lp2 = 0;
     else {
       nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
@@ -3934,10 +3932,8 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
   const double sqrt_Lp2 = sqrt(Lp2);
   const double phi = nanogeofik_atan::atan2(-r_O7S_E[1], -r_O7S_E[0]);
   double tmp = (Lp2 + a7 * a7 - lp2) / (2 * sqrt_Lp2 * a7);
-  if (tmp > 1.0) {
-    if ((tmp - 1) * (tmp - 1) < SING_TOL * SING_TOL)
-      tmp = 1.0;
-    else {
+  if (!clamp_trig_roundoff(tmp)) {
+    {
       nanogeofik_log() << "\nERROR: unable to assemble kinematic chain\n";
       for (int i = 0; i < 8; ++i) {
         fill(qsols[i].begin(), qsols[i].end(), NAN);
@@ -3983,7 +3979,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
     ry = s6[0] * j_C_O[0] + s6[1] * j_C_O[1] + s6[2] * j_C_O[2];
     rz = s6[0] * k_C_O[0] + s6[1] * k_C_O[1] + s6[2] * k_C_O[2];
     tmp = -rz * cg2 / (ry * sg2);
-    if (tmp * tmp > 1) continue;
+    if (!clamp_trig_roundoff(tmp)) continue;
     const double sin_gamma = tmp;
     const double cos_gamma = sqrt(std::max(0.0, 1.0 - sin_gamma * sin_gamma));
     for (int gamma_branch = 0; gamma_branch < 2; ++gamma_branch) {
@@ -3993,7 +3989,7 @@ unsigned int franka_J_ik_q4(const array<double, 3>& r,
             i_C_O[1] * tmp_v[0] + j_C_O[1] * tmp_v[1] + k_C_O[1] * tmp_v[2],
             i_C_O[2] * tmp_v[0] + j_C_O[2] * tmp_v[1] + k_C_O[2] * tmp_v[2]};
       Cross_(s5, r6, s4);
-      const double inverse_s4_norm = 1.0 / (r6_norm * fabs(sg2));
+      const double inverse_s4_norm = 1.0 / (r6_norm * sg2);
       s4 = {s4[0] * inverse_s4_norm, s4[1] * inverse_s4_norm,
             s4[2] * inverse_s4_norm};
       Cross_(s5, s4, r4);
