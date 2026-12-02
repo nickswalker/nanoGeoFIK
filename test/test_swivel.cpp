@@ -10,10 +10,10 @@
 //  - every returned arm holds the requested swivel to 1e-9 rad and reaches
 //    the pose;
 //  - the source configuration is among the returned arms in at least 98% of
-//    random trials, elbow-up and elbow-down, and in all but 0.5% of those
+//    random trials, elbow-up and elbow-down, and in all but 0.2% of those
 //    with room for it.  Some poses have more than four arms at a swivel,
-//    which the 8 rows cannot hold, and some a nearly straight elbow, where
-//    the swivel is undefined;
+//    which the 8 rows cannot hold, and a few an elbow so nearly straight
+//    that the swivel is ill-conditioned;
 //  - the swivel is continuous through the old pole;
 //  - the Jacobian variant returns the same rows and their Jacobians;
 //  - a SwivelPlan solves exactly as the direct call does.
@@ -180,7 +180,7 @@ int main() {
               << recovered << "/" << trials << " (" << missed_with_room
               << " missed with rows to spare)\n";
     require(recovered >= 0.98 * trials, "too few configurations recovered");
-    require(missed_with_room <= 0.005 * trials,
+    require(missed_with_room <= 0.002 * trials,
             "configurations missed with rows to spare");
   }
 
