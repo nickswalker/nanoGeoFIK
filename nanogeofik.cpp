@@ -2180,10 +2180,13 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
       const double cos_d = cos_psi * w - sin_psi * sin_u;
       const double sin_d = sin_psi * w + cos_psi * sin_u;
       // Bring the candidate into the sweep window (its width is below 2*pi,
-      // so the representative is unique).
+      // so the representative is unique). The window is closed, with the
+      // round-off allowance check_limits() clamps back to the boundary: an
+      // arm with q7 exactly on its limit is a solution. Wrap relative to the
+      // widened bound, or a root a few ulps below d_lo lands a turn above.
       double delta = nanogeofik_atan::atan2(sin_d, cos_d);
-      delta -= TWO_PI * std::floor((delta - d_lo) / TWO_PI);
-      if (!(delta > d_lo && delta < d_hi)) continue;
+      delta -= TWO_PI * std::floor((delta - (d_lo - JOINT_LIMIT_TOL)) / TWO_PI);
+      if (!(delta <= d_hi + JOINT_LIMIT_TOL)) continue;
       double f_pair[2];
       bool valid_pair[2];
       double l_at_delta;
@@ -2316,6 +2319,26 @@ static bool assemble_q5_arm(const Q5Root& root, const array<double, 3>& i_E_O,
   return true;
 }
 
+// Duplicate arms can only arise where the two elbow assemblies meet at an
+// (almost) flat triangle. True when the pair at accepted[n_accepted] repeats
+// an earlier pair. Both q5 entry points use it, so they report the same arms.
+static bool q5_is_duplicate_arm(const array<array<double, 7>, 8>& accepted,
+                                const unsigned int n_accepted) {
+  for (unsigned int k = 0; k < n_accepted; k += 2) {
+    bool match = true;
+    for (int j = 0; j < 7 && match; ++j) {
+      if (fabs(q5_wrap_two_pi(accepted[n_accepted][j] - accepted[k][j])) >
+          Q5_SOLUTION_DUP_TOL)
+        match = false;
+      if (fabs(q5_wrap_two_pi(accepted[n_accepted + 1][j] -
+                              accepted[k + 1][j])) > Q5_SOLUTION_DUP_TOL)
+        match = false;
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
 NANOGEOFIK_TARGET_CLONES
 unsigned int franka_ik_q5(const array<double, 3>& r,
                           const array<double, 9>& ROE_in, const double q5,
@@ -2382,22 +2405,7 @@ unsigned int franka_ik_q5(const array<double, 3>& r,
                                 accepted[n_accepted][4],
                                 accepted[n_accepted][5],
                                 accepted[n_accepted][6]};
-    // Duplicate arms can only arise where the two elbow assemblies meet at
-    // an (almost) flat triangle; drop them instead of reporting repeats.
-    bool duplicate = false;
-    for (unsigned int k = 0; k < n_accepted && !duplicate; k += 2) {
-      bool match = true;
-      for (int j = 0; j < 7 && match; ++j) {
-        if (fabs(q5_wrap_two_pi(accepted[n_accepted][j] - accepted[k][j])) >
-            Q5_SOLUTION_DUP_TOL)
-          match = false;
-        if (fabs(q5_wrap_two_pi(accepted[n_accepted + 1][j] -
-                                accepted[k + 1][j])) > Q5_SOLUTION_DUP_TOL)
-          match = false;
-      }
-      duplicate = match;
-    }
-    if (duplicate) continue;
+    if (q5_is_duplicate_arm(accepted, n_accepted)) continue;
     n_accepted += 2;
   }
   for (unsigned int k = 0; k < n_accepted; ++k) {
@@ -4359,37 +4367,69 @@ unsigned int franka_J_ik_q5(const array<double, 3>& r,
   const unsigned int n_roots =
       find_q5_roots(i_E_O, j_E_O, r_O7S_O, sin_q5, roots, tuning);
   array<double, 3> s2, s3, s4, s5, s6, r4, r6;
-  unsigned int assembled_sols = 0;
+  array<array<double, 7>, 8> accepted;
+  // The root behind each accepted pair, and whether its joint angles are in
+  // accepted yet (JacobianOnly fills them only when needed).
+  unsigned int accepted_root[4];
+  bool has_joints[4] = {false, false, false, false};
+  unsigned int n_accepted = 0;
+  const auto recover_joints = [&](const unsigned int root_index,
+                                  const unsigned int row) {
+    const array<double, 6> sol1 =
+        q_from_axes_with_q5(s2, s3, s4, s5, s6, k_E_O, q5);
+    const array<double, 3> sol2 = q_from_flipped_shoulder(sol1);
+    const double q7 = PI / 4.0 - roots[root_index].delta;
+    accepted[row] = {sol1[0], sol1[1], sol1[2], sol1[3], sol1[4], sol1[5], q7};
+    accepted[row + 1] = {sol2[0],          sol2[1],          sol2[2],
+                         accepted[row][3], accepted[row][4], accepted[row][5],
+                         accepted[row][6]};
+  };
   // Each root fills two of the eight solution rows; see franka_ik_q5().
-  for (unsigned int i = 0; i < n_roots && assembled_sols + 2 <= 8; ++i) {
+  for (unsigned int i = 0; i < n_roots && n_accepted + 2 <= 8; ++i) {
+    // Duplicates (see q5_is_duplicate_arm()) share q7, so JacobianOnly
+    // recovers joint angles only when an accepted arm's q7 is that close;
+    // the margin keeps this a superset of the check on the angles.
+    bool maybe_duplicate = false;
+    for (unsigned int k = 0; k < n_accepted / 2 && !maybe_duplicate; ++k)
+      maybe_duplicate =
+          fabs(q5_wrap_two_pi(roots[i].delta - roots[accepted_root[k]].delta)) <=
+          2.0 * Q5_SOLUTION_DUP_TOL;
+    if (maybe_duplicate && !joint_angles) {
+      // Bring every accepted arm's joint angles up to date first; assembly
+      // is deterministic, so these are the values franka_ik_q5() compares.
+      for (unsigned int k = 0; k < n_accepted / 2; ++k) {
+        if (has_joints[k]) continue;
+        assemble_q5_arm(roots[accepted_root[k]], i_E_O, j_E_O, r_O7S_O, cos_q5,
+                        q1_sing, s2, s3, s4, s5, s6, r4, r6);
+        recover_joints(accepted_root[k], 2 * k);
+        has_joints[k] = true;
+      }
+    }
     if (!assemble_q5_arm(roots[i], i_E_O, j_E_O, r_O7S_O, cos_q5, q1_sing, s2,
                          s3, s4, s5, s6, r4, r6))
       continue;
     if (fabs(q5_wrap_two_pi(signed_angle(s4, s6, s5) - q5)) >
         Q5_LOCK_VERIFY_TOL)
       continue;
-    save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, assembled_sols / 2,
-               Jacobian_ee);
-    if (joint_angles) {
-      const array<double, 6> sol1 =
-          q_from_axes_with_q5(s2, s3, s4, s5, s6, k_E_O, q5);
-      const array<double, 3> sol2 = q_from_flipped_shoulder(sol1);
-      const double q7 = PI / 4.0 - roots[i].delta;
-      qsols[assembled_sols] = {sol1[0], sol1[1], sol1[2], sol1[3],
-                               sol1[4], sol1[5], q7};
-      check_limits(qsols[assembled_sols], 7, tuning);
-      qsols[assembled_sols + 1] = {sol2[0],
-                                   sol2[1],
-                                   sol2[2],
-                                   qsols[assembled_sols][3],
-                                   qsols[assembled_sols][4],
-                                   qsols[assembled_sols][5],
-                                   qsols[assembled_sols][6]};
-      check_limits(qsols[assembled_sols + 1], 3, tuning);
+    const bool need_joints = joint_angles || maybe_duplicate;
+    if (need_joints) {
+      recover_joints(i, n_accepted);
+      if (maybe_duplicate && q5_is_duplicate_arm(accepted, n_accepted))
+        continue;
     }
-    assembled_sols += 2;
+    save_J_sol(s2, s3, s4, s5, s6, k_E_O, r4, r6, r, Jsols, n_accepted / 2,
+               Jacobian_ee);
+    accepted_root[n_accepted / 2] = i;
+    has_joints[n_accepted / 2] = need_joints;
+    n_accepted += 2;
   }
-  return assembled_sols;
+  if (joint_angles) {
+    for (unsigned int k = 0; k < n_accepted; ++k) {
+      qsols[k] = accepted[k];
+      check_limits(qsols[k], 7, tuning);
+    }
+  }
+  return n_accepted;
 }
 
 // ============================================================================
