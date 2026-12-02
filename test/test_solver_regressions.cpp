@@ -8,6 +8,11 @@
 // 3. franka_ik_swivel_nearest() allocated on every call (stable_sort).
 // 4. franka_ik_q6() and franka_J_ik_q6() assembled poses up to ~10 um out of
 //    reach into rows that miss them by as much.
+// 5. An arm with joint 7 at a stop was missed by the swivel solver unless its
+//    swivel happened to cross theta between samples.
+// 6. Near the joint-5 cone fold (q5 near +-pi/2) arms were missed: the
+//    swivel turns back at the cone's edge, and is computed there only to
+//    about 1e-13 over the distance to the edge.
 
 #include <cmath>
 #include <cstdint>
@@ -170,6 +175,55 @@ void q6_out_of_reach() {
   }
 }
 
+bool recovered(const Q& source) {
+  const Pose p = pose_of(source);
+  std::array<Q, 16> rows;
+  const unsigned n = franka_ik_swivel(p.r, p.R, franka_swivel(source), rows);
+  for (unsigned i = 0; i < n; ++i)
+    if (max_joint_distance(rows[i], source) < 1e-6) return true;
+  return false;
+}
+
+void q7_at_stops() {
+  // Portable pseudo-random configurations with joint 7 parked at a stop.
+  std::uint64_t state = 0x9e3779b97f4a7c15u;
+  auto uniform = [&state] {
+    state = state * 6364136223846793005u + 1442695040888963407u;
+    return static_cast<double>(state >> 11) * 0x1p-53;
+  };
+  const JointLimits& L = kPandaJointLimits;
+  int misses = 0;
+  for (int t = 0; t < 300; ++t) {
+    Q q;
+    for (int j = 0; j < 7; ++j)
+      q[j] = L.lower[j] + (L.upper[j] - L.lower[j]) * uniform();
+    for (const double stop : {L.lower[6], L.upper[6]}) {
+      q[6] = stop;
+      misses += !recovered(q);
+    }
+  }
+  if (misses) std::cerr << misses << " of 600 arms at a q7 stop missed\n";
+  require(misses == 0, "arms with joint 7 at a stop returned");
+}
+
+void cone_fold() {
+  // Arms with q5 = pi/2 - 1e-4 that were missed: near the cone's edge, where
+  // the swivel turns back without crossing theta between samples.
+  const Q arms[] = {
+      {-2.8818395052875529, 0.043257890550105704, 1.3150340857425731,
+       -0.31500039119257539, 1.5706963267948966, 1.6053669450547292,
+       -0.012814534339608058},
+      {0.148301465307244, 0.09615942324129774, -1.6755415342389495,
+       -0.47785919887943035, 1.5706963267948966, 0.29244958288650424,
+       -0.59616223120498402},
+      {-0.98676566475158223, -0.066122525014292624, -0.16303230331054713,
+       -0.45208258233108833, 1.5706963267948966, 2.2292252606864684,
+       -2.4475240187741933},
+  };
+  for (const Q& q : arms)
+    require(recovered(q), "arm near the cone fold returned");
+}
+
 }  // namespace
 
 void* operator new(std::size_t size) {
@@ -185,6 +239,8 @@ int main() {
   stale_custom_limits();
   nearest_does_not_allocate();
   q6_out_of_reach();
+  q7_at_stops();
+  cone_fold();
   if (failures) {
     std::cerr << failures << " failures\n";
     return EXIT_FAILURE;

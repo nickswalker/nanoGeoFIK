@@ -4037,12 +4037,31 @@ struct SwivelConeEdge {
   int elbow;
 };
 
+// A branch's swivel at one q7, as swivel_arm_cs() gives it.
+struct SwivelSpot {
+  double x, phi_cos, phi_sin;
+  int branch;
+};
+struct SwivelRunEnd {
+  unsigned int i[3];
+  int branch;
+};
+
 struct SwivelSamples {
   SwivelBranchSamples branches[kSwivelBranches];
   vector<SwivelConeEdge> cone_edges;
+  // Arms at which a root need not show as a change of sign between samples:
+  // at joint 7's limits (an arm parked at the stop), and at the cone's edges
+  // (q5 = +-pi/2), where the swivel turns back.
+  vector<SwivelSpot> spots;
+  // The ends of runs of at least three linked samples, each as the end
+  // sample and its two neighbours in the run (see swivel_run_ends()).
+  vector<SwivelRunEnd> run_ends;
   void clear() {
     for (SwivelBranchSamples& b : branches) b.clear();
     cone_edges.clear();
+    spots.clear();
+    run_ends.clear();
   }
 };
 
@@ -4372,6 +4391,7 @@ static void swivel_wrist(const SwivelContext& c, const double q7,
 // branches.  False if either does not close.
 struct SwivelElbow {
   double sa2, cos_gamma;
+  double sin_triangle;  // |sin| of the elbow triangle's angle at the wrist
   array<double, 3> s5;  // cone 0
 };
 
@@ -4393,6 +4413,7 @@ static bool swivel_elbow(const SwivelWrist& w, const int elbow,
   const double v[3] = {-sa2 * cos_gamma, -sa2 * sin_gamma, -ca2};
   e.sa2 = sa2;
   e.cos_gamma = cos_gamma;
+  e.sin_triangle = fabs(sin_actmp);
   e.s5 = {w.i_C_O[0] * v[0] + w.j_C_O[0] * v[1] + w.k_C_O[0] * v[2],
           w.i_C_O[1] * v[0] + w.j_C_O[1] * v[1] + w.k_C_O[1] * v[2],
           w.i_C_O[2] * v[0] + w.j_C_O[2] * v[1] + w.k_C_O[2] * v[2]};
@@ -4429,14 +4450,20 @@ static bool swivel_cone(const SwivelContext& c, const SwivelWrist& w,
 // The swivel of the arm on `branch` at q7, measured exactly as
 // franka_swivel() does, as its cosine and sine scaled alike by a positive
 // factor, and, if q is given, the arm's joints, raw (no joint limits).  False
-// if it does not assemble.
+// if it does not assemble.  `conditioning`, if given: the smaller of
+// cos(gamma) of the joint-5 cone and sin of the elbow triangle's angle, which
+// vanish at the cone's and the triangle's edges, where the swivel moves as
+// the square root of the distance to the edge and is computed only to about
+// machine epsilon over this.
 static bool swivel_arm_cs(const SwivelContext& c, const double q7,
                           const int branch, double& phi_cos, double& phi_sin,
-                          array<double, 7>* q = nullptr) {
+                          array<double, 7>* q = nullptr,
+                          double* conditioning = nullptr) {
   SwivelWrist w;
   swivel_wrist(c, q7, w);
   SwivelElbow e;
   if (!swivel_elbow(w, branch >> 1, e)) return false;
+  if (conditioning) *conditioning = std::min(e.cos_gamma, e.sin_triangle);
   array<double, 3> s5, s4, r4;
   if (!swivel_cone(c, w, e, branch & 1, phi_cos, phi_sin, s5, s4, r4))
     return false;
@@ -4522,6 +4549,16 @@ static double swivel_cone_margin(const SwivelContext& c, const double q7,
 // swivel.
 constexpr double SWIVEL_ROOT_TOL = 1e-13;
 constexpr double SWIVEL_ACCEPT_TOL = 1e-10;
+// Within about 1e-3 of an edge of the cone or the triangle (q5 near +-pi/2,
+// or the elbow near flat) the swivel is computed only to about 1e-13 over
+// `conditioning` (see swivel_arm_cs()), and an arm can miss theta by more
+// than SWIVEL_ACCEPT_TOL while reproducing the pose exactly: accept it to
+// that, up to SWIVEL_EDGE_ACCEPT_TOL.
+constexpr double SWIVEL_EDGE_ACCEPT_TOL = 1e-8;
+static double swivel_accept_tol(const double conditioning) {
+  return std::min(SWIVEL_EDGE_ACCEPT_TOL,
+                  std::max(SWIVEL_ACCEPT_TOL, 1e-13 / conditioning));
+}
 constexpr int SWIVEL_REFINE_ITERATIONS = 60;
 // A bracket whose ends both stay this far from theta after this many
 // steps holds a jump rather than a root.
@@ -4530,6 +4567,8 @@ constexpr double kSwivelJumpError = 0.25;
 // Bisections a bracket far from theta at both ends gets before it is taken
 // for a jump: they narrow it 64-fold.
 constexpr int kSwivelJumpBisections = 6;
+// Probes towards an edge for a point nearer theta than the end of a run.
+constexpr int kSwivelEdgeProbes = 6;
 // Located roots kept for selection; more than any pose has shown.
 constexpr int SWIVEL_MAX_CANDIDATES = 16;
 
@@ -4548,9 +4587,11 @@ class SwivelRootFinder {
   // The angle of the swivel turned back by theta, rather than a difference
   // of angles: as accurate near theta as the swivel itself.
   double error(const double q7, const int branch, array<double, 7>* q = nullptr,
-               const double period = TWO_PI) const {
+               const double period = TWO_PI,
+               double* conditioning = nullptr) const {
     double phi_cos, phi_sin;
-    if (!swivel_arm_cs(c_, q7, branch, phi_cos, phi_sin, q)) return NAN;
+    if (!swivel_arm_cs(c_, q7, branch, phi_cos, phi_sin, q, conditioning))
+      return NAN;
     const double e =
         nanogeofik_atan::atan2(phi_sin * theta_cos_ - phi_cos * theta_sin_,
                                phi_cos * theta_cos_ + phi_sin * theta_sin_);
@@ -4618,6 +4659,68 @@ class SwivelRootFinder {
   // swivel just touches theta.  Walk to the extremum by successive parabolic
   // interpolation and bracket the roots if it crosses zero.
   void extremum(double x[3], double e[3], const int branch) {
+    extremum_in(x, e, branch, [](const double t) { return t; });
+  }
+
+  // At an end of a run of samples whose error falls towards it: beside an
+  // edge of the triangle or cone the swivel moves as the square root of the
+  // distance to the edge, and can cross theta twice between the end and the
+  // next sample.  Walk to the extremum in the square root of the distance
+  // from the end, x_end, where the swivel is smooth.  x and e: the end and
+  // the next two samples.
+  void edge_extremum(const double x[3], const double e[3], const int branch) {
+    const double x_end = x[0];
+    const double direction = x[1] > x_end ? 1.0 : -1.0;
+    auto to_q7 = [&](const double t) { return x_end + direction * t * t; };
+    double t[3] = {0.0, sqrt(fabs(x[1] - x_end)), sqrt(fabs(x[2] - x_end))};
+    double et[3] = {e[0], e[1], e[2]};
+    // A point between the end and the next sample nearer theta than the end
+    // makes a triple for the walk: the vertex of the parabola in t, else a
+    // golden-section step; nearer the end each time it is not nearer.
+    for (int it = 0; it < kSwivelEdgeProbes; ++it) {
+      const double d01 = (et[1] - et[0]) / (t[1] - t[0]);
+      const double d12 = (et[2] - et[1]) / (t[2] - t[1]);
+      const double curvature = (d12 - d01) / (t[2] - t[0]);
+      double probe = 0.5 * (t[0] + t[1]) - d01 / (2.0 * curvature);
+      if (!(curvature != 0.0) || !(0.0 < probe && probe < t[1]))
+        probe = 0.381966 * t[1];
+      if (!(0.0 < probe && probe < t[1])) return;
+      const double ep = error(to_q7(probe), branch);
+      if (!std::isfinite(ep)) return;
+      if (fabs(ep) <= SWIVEL_ROOT_TOL) return add(to_q7(probe), branch);
+      if ((ep < 0.0) != (et[0] < 0.0)) {
+        bracket_mapped(0.0, et[0], probe, ep, branch, to_q7);
+        bracket_mapped(probe, ep, t[1], et[1], branch, to_q7);
+        return;
+      }
+      if (fabs(ep) < fabs(et[0])) {
+        double tt[3] = {t[0], probe, t[1]};
+        double ee[3] = {et[0], ep, et[1]};
+        return extremum_in(tt, ee, branch, to_q7);
+      }
+      t[2] = t[1];
+      et[2] = et[1];
+      t[1] = probe;
+      et[1] = ep;
+    }
+  }
+
+  // bracketed() on [t_a, t_b] in a coordinate t; to_q7 may reverse it.
+  template <class ToQ7>
+  void bracket_mapped(const double t_a, const double e_a, const double t_b,
+                      const double e_b, const int branch, const ToQ7& to_q7) {
+    const double x_a = to_q7(t_a), x_b = to_q7(t_b);
+    if (x_a <= x_b)
+      bracketed(x_a, e_a, x_b, e_b, branch);
+    else
+      bracketed(x_b, e_b, x_a, e_a, branch);
+  }
+
+  // extremum() in a coordinate t, with q7 = to_q7(t) increasing or
+  // decreasing in t.
+  template <class ToQ7>
+  void extremum_in(double x[3], double e[3], const int branch,
+                   const ToQ7& to_q7) {
     for (int it = 0; it < SWIVEL_REFINE_ITERATIONS; ++it) {
       const double d01 = (e[1] - e[0]) / (x[1] - x[0]);
       const double d12 = (e[2] - e[1]) / (x[2] - x[1]);
@@ -4630,12 +4733,12 @@ class SwivelRootFinder {
         vertex = x[2] - x[1] > x[1] - x[0] ? x[1] + 0.381966 * (x[2] - x[1])
                                            : x[1] - 0.381966 * (x[1] - x[0]);
       if (!(x[0] < vertex && vertex < x[2]) || vertex == x[1]) break;
-      const double ev = error(vertex, branch);
+      const double ev = error(to_q7(vertex), branch);
       if (!std::isfinite(ev)) break;
-      if (fabs(ev) <= SWIVEL_ROOT_TOL) return add(vertex, branch);
+      if (fabs(ev) <= SWIVEL_ROOT_TOL) return add(to_q7(vertex), branch);
       if ((ev < 0.0) != (e[1] < 0.0)) {
-        bracketed(x[0], e[0], vertex, ev, branch);
-        bracketed(vertex, ev, x[2], e[2], branch);
+        bracket_mapped(x[0], e[0], vertex, ev, branch, to_q7);
+        bracket_mapped(vertex, ev, x[2], e[2], branch, to_q7);
         return;
       }
       if (!(fabs(ev) < fabs(e[1]))) {
@@ -4660,7 +4763,7 @@ class SwivelRootFinder {
       e[1] = ev;
     }
     // A touching root: theta is the extremum itself.
-    if (fabs(e[1]) <= SWIVEL_ACCEPT_TOL) add(x[1], branch);
+    if (fabs(e[1]) <= SWIVEL_EDGE_ACCEPT_TOL) add(to_q7(x[1]), branch);
   }
 
   unsigned int count() const { return count_; }
@@ -4672,8 +4775,9 @@ class SwivelRootFinder {
   void add(const double q7, const int branch) {
     if (count_ == SWIVEL_MAX_CANDIDATES) return;
     SwivelCandidate candidate;
-    const double e = error(q7, branch, &candidate.q);
-    if (!(fabs(e) <= SWIVEL_ACCEPT_TOL)) return;
+    double conditioning = 1.0;
+    const double e = error(q7, branch, &candidate.q, TWO_PI, &conditioning);
+    if (!(fabs(e) <= swivel_accept_tol(conditioning))) return;
     for (unsigned int i = 0; i < count_; ++i)
       if (candidates_[i].branch == branch &&
           fabs(candidates_[i].q7 - q7) < 1e-9)
@@ -4887,8 +4991,12 @@ static void swivel_locate_edges(const SwivelContext& c,
                             limits.upper[6], edges + n_edges);
   for (unsigned int k = 0; k < n_edges; ++k) {
     for (const double side : {-1.0, 1.0}) {
-      const double x_in = edges[k] + side * 2.0 * spacing;
-      if (x_in < limits.lower[6] || x_in > limits.upper[6]) continue;
+      // Near a limit of joint 7 the point inside is the limit itself: an
+      // arm parked at the stop beside the edge is no less a solution.
+      const double x_in =
+          std::min(std::max(edges[k] + side * 2.0 * spacing, limits.lower[6]),
+                   limits.upper[6]);
+      if (fabs(x_in - edges[k]) <= 1e-12 * (1.0 + fabs(edges[k]))) continue;
       // Outside the triangle no branch assembles.
       if (!(wrist_length(x_in) < b1 + b2 && wrist_length(x_in) > fabs(b1 - b2)))
         continue;
@@ -4900,6 +5008,24 @@ static void swivel_locate_edges(const SwivelContext& c,
       bool edge_oks[kSwivelBranches], in_oks[kSwivelBranches];
       swivel_arms_cs(c, x_out, edge_cos, edge_sin, edge_oks);
       swivel_arms_cs(c, x_in, in_cos, in_sin, in_oks);
+      // A sliver between the edge and the cone closing can hold no sweep
+      // sample, and the sweep then sees no edge of the cone: look a coarse
+      // step past the point inside.
+      for (int elbow = 0; elbow < 2; ++elbow) {
+        if (!in_oks[2 * elbow] && !in_oks[2 * elbow + 1]) continue;
+        const double x_far = std::min(
+            std::max(x_in + side * q7_step, limits.lower[6]), limits.upper[6]);
+        if (x_far == x_in) continue;
+        const double lo = std::min(x_in, x_far), hi = std::max(x_in, x_far);
+        bool known = false;
+        for (const SwivelConeEdge& edge : samples.cone_edges)
+          known = known || (edge.elbow == elbow &&
+                            std::max(edge.x_valid, edge.x_invalid) >= lo &&
+                            std::min(edge.x_valid, edge.x_invalid) <= hi);
+        if (!known && samples.cone_edges.size() < kSwivelMaxConeEdges &&
+            swivel_cone_margin(c, x_far, elbow) < 0.0)
+          samples.cone_edges.push_back({x_in, x_far, elbow});
+      }
       unsigned int regular = 0;
       for (int branch = 0; branch < kSwivelBranches; ++branch) {
         double x_edge = x_out, x_inner = x_in;
@@ -4962,6 +5088,19 @@ static void swivel_locate_edges(const SwivelContext& c,
       }
       if (m == 0.0) break;
     }
+    // Just past the edge the clamped cone gives the arm at the edge itself,
+    // where its two branches meet (cos(gamma) = 0).
+    {
+      double at_cos[kSwivelBranches], at_sin[kSwivelBranches];
+      bool at_ok[kSwivelBranches];
+      swivel_arms_cs(c, x_out, at_cos, at_sin, at_ok, 1u << edge.elbow);
+      for (int cone = 0; cone < 2; ++cone) {
+        const int branch = 2 * edge.elbow + cone;
+        if (at_ok[branch])
+          samples.spots.push_back(
+              {x_out, at_cos[branch], at_sin[branch], branch});
+      }
+    }
     if (fabs(x_in - edge.x_valid) <= 1e-12 * (1.0 + fabs(x_in))) continue;
     const bool below = x_in > edge.x_valid;
     double at_cos[kSwivelBranches], at_sin[kSwivelBranches];
@@ -4975,6 +5114,15 @@ static void swivel_locate_edges(const SwivelContext& c,
       added |= 1u << branch;
     }
     if (added) add_between_all(x_in, edge.x_valid, added);
+  }
+
+  for (const double x : {limits.lower[6], limits.upper[6]}) {
+    double at_cos[kSwivelBranches], at_sin[kSwivelBranches];
+    bool at_ok[kSwivelBranches];
+    swivel_arms_cs(c, x, at_cos, at_sin, at_ok);
+    for (int branch = 0; branch < kSwivelBranches; ++branch)
+      if (at_ok[branch])
+        samples.spots.push_back({x, at_cos[branch], at_sin[branch], branch});
   }
 
   for (int branch = 0; branch < kSwivelBranches; ++branch)
@@ -5083,6 +5231,44 @@ static unsigned int swivel_rows(const SwivelContext& c,
     }
   }
 
+  // The ends of runs of linked samples whose error falls towards them
+  // within the band; see SwivelRootFinder::edge_extremum().
+  for (const SwivelRunEnd& end : samples.run_ends) {
+    const SwivelBranchSamples& b = samples.branches[end.branch];
+    double es[3], ec[3];
+    for (int k = 0; k < 3; ++k) {
+      es[k] = theta_sin * b.phi_cos[end.i[k]] - theta_cos * b.phi_sin[end.i[k]];
+      ec[k] = theta_cos * b.phi_cos[end.i[k]] + theta_sin * b.phi_sin[end.i[k]];
+    }
+    // Most ends are far from theta; rule those out before the angles.
+    if (!(ec[0] > 0.0 && fabs(es[0]) < TAN_ERR_THRESH * ec[0]) ||
+        (es[0] < 0.0) != (es[1] < 0.0))
+      continue;
+    double x[3], e[3];
+    for (int k = 0; k < 3; ++k) {
+      x[k] = b.x[end.i[k]];
+      e[k] = angle(es[k], ec[k]);
+    }
+    if (!(fabs(e[0]) < ERR_THRESH) || (e[0] < 0.0) != (e[1] < 0.0) ||
+        !(fabs(e[0]) < fabs(e[1])))
+      continue;
+    const double lo = std::min(x[0], x[1]), hi = std::max(x[0], x[1]);
+    bool found = false;
+    for (unsigned int k = 0; k < finder.count() && !found; ++k)
+      found = finder[k].branch == end.branch && finder[k].q7 >= lo &&
+              finder[k].q7 <= hi;
+    if (!found) finder.edge_extremum(x, e, end.branch);
+  }
+
+  // Arms at the limits of joint 7 and at the cone's edges within the
+  // acceptance band (add() makes the final call).
+  for (const SwivelSpot& spot : samples.spots) {
+    const double es = theta_sin * spot.phi_cos - theta_cos * spot.phi_sin;
+    const double ec = theta_cos * spot.phi_cos + theta_sin * spot.phi_sin;
+    if (ec > 0.0 && fabs(es) <= SWIVEL_EDGE_ACCEPT_TOL * ec)
+      finder.bracketed(spot.x, 0.0, spot.x, 0.0, spot.branch);
+  }
+
   // Near-tangent approaches: walk to the extremum, and bracket the roots if
   // it crosses theta.  Skip those beside a root already found.
   for (unsigned int k = 0; k < n_tangents; ++k) {
@@ -5153,6 +5339,29 @@ static unsigned int swivel_rows(const SwivelContext& c,
 }
 
 // Raw swivel rows for (r, ROE, theta): sweep, reduce and locate.
+// Finds the ends of the runs of linked samples, which depend on the pose
+// alone, once per sweep.  A run's first sample is the one after an unlinked
+// one; its last, one followed by an unlinked one or by none.
+static void swivel_run_ends(SwivelSamples& samples) {
+  samples.run_ends.reserve(4 * kSwivelBranches);
+  for (int branch = 0; branch < kSwivelBranches; ++branch) {
+    const SwivelBranchSamples& b = samples.branches[branch];
+    const unsigned int n = static_cast<unsigned int>(b.size());
+    // link[i] is 0 at the first sample of each run, so a run starts at i and
+    // ends at the sample before the next start, or at the last sample.
+    unsigned int start = 0;
+    for (unsigned int i = 1; i <= n; ++i) {
+      if (i < n && b.link[i]) continue;
+      // [start, i) is a run.
+      if (i - start >= 3) {
+        samples.run_ends.push_back({{start, start + 1, start + 2}, branch});
+        samples.run_ends.push_back({{i - 1, i - 2, i - 3}, branch});
+      }
+      start = i;
+    }
+  }
+}
+
 // Sweeps the pose into samples.  False if it cannot be reached at any swivel.
 static bool swivel_sample(const array<double, 3>& r,
                           const array<double, 9>& ROE,
@@ -5164,6 +5373,7 @@ static bool swivel_sample(const array<double, 3>& r,
   run_swivel_sweep(c.geometry, tuning.n_points, tuning.n_fine_search, tuning,
                    collector);
   swivel_locate_edges(c, samples);
+  swivel_run_ends(samples);
   return true;
 }
 
