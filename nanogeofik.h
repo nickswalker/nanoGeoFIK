@@ -5,6 +5,7 @@
 
 #include <Eigen/Dense>
 #include <array>
+#include <cstddef>
 #include <vector>
 
 constexpr double PI = 3.14159265358979323846;
@@ -161,6 +162,32 @@ unsigned int franka_ik_q7(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE, const double q7,
                           std::array<std::array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning = {});
+
+/**
+ * @brief Many franka_ik_q7() solves at once, vectorized across poses.
+ * @param n         number of solves.
+ * @param r         n positions of frame E with respect to frame O.
+ * @param ROE       n rotation matrices of frame E (row-major).
+ * @param q7        n joint-7 angles (radians).
+ * @param qsols     n solution arrays; qsols[i] receives what
+ *                  franka_ik_q7(r[i], ROE[i], q7[i], ...) would, to round-off.
+ * @param counts    n solution counts, as franka_ik_q7() returns.
+ * @param tuning    [optional] as for franka_ik_q7(); shared by every solve.
+ */
+void franka_ik_q7_batch(std::size_t n, const std::array<double, 3>* r,
+                        const std::array<double, 9>* ROE, const double* q7,
+                        std::array<std::array<double, 7>, 8>* qsols,
+                        unsigned int* counts, const SolverTuning& tuning = {});
+
+/**
+ * @brief franka_ik_q7() for one pose at n values of q7: a sweep of the
+ *        self-motion.  As franka_ik_q7_batch() with r and ROE repeated.
+ */
+void franka_ik_q7_sweep(const std::array<double, 3>& r,
+                        const std::array<double, 9>& ROE, std::size_t n,
+                        const double* q7,
+                        std::array<std::array<double, 7>, 8>* qsols,
+                        unsigned int* counts, const SolverTuning& tuning = {});
 
 /**
  * @brief IK with swivel angle as free variable using stereographic SEW.

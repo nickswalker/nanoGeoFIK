@@ -47,6 +47,8 @@ enum class Frame : uint8_t {
 | [`franka_ik_q5`](#franka_ik_q5) | Joint angles | $q_5$ joint angle | Closed-form analytical IK locking joint 5 |
 | [`franka_ik_q6`](#franka_ik_q6) | Joint angles | $q_6$ joint angle | Analytical IK locking joint 6 |
 | [`franka_ik_q7`](#franka_ik_q7) | Joint angles | $q_7$ joint angle | Analytical IK locking joint 7 |
+| [`franka_ik_q7_batch`](#franka_ik_q7_batch) | Joint angles | $q_7$ per pose | `franka_ik_q7` for many poses, SIMD across solves |
+| [`franka_ik_q7_sweep`](#franka_ik_q7_sweep) | Joint angles | Many $q_7$ | `franka_ik_q7` for one pose at many $q_7$ (self-motion sweep) |
 | [`franka_ik_swivel`](#franka_ik_swivel) | Joint angles | Swivel angle $\theta$ | Numerical IK with SIMD sweep over $q_7$ |
 | [`franka_J_ik_q4`](#franka_j_ik_q4) | Joint angles + Jacobians | $q_4$ joint angle | Analytical IK + Jacobians locking joint 4 |
 | [`franka_J_ik_q5`](#franka_j_ik_q5) | Joint angles + Jacobians | $q_5$ joint angle | Closed-form IK + Jacobians locking joint 5 |
@@ -153,6 +155,38 @@ Solves the IK with $q_7$ as the free redundancy parameter, generating candidate 
 * `q7` joint angle of joint 7 (radians). 
 * `qsols` array to store up to 8 solutions.
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
+
+---
+
+<a id="franka_ik_q7_batch"></a>
+#### `franka_ik_q7_batch`
+
+```cpp
+void franka_ik_q7_batch(std::size_t n, const std::array<double, 3>* r,
+                        const std::array<double, 9>* ROE, const double* q7,
+                        std::array<std::array<double, 7>, 8>* qsols,
+                        unsigned int* counts, const SolverTuning& tuning = {});
+```
+Runs `franka_ik_q7(r[i], ROE[i], q7[i], qsols[i], tuning)` for `i < n` and stores each return value in `counts[i]`, several solves per SIMD instruction. Every sample gets the same row count, the same NaN entries and the same joints as `franka_ik_q7`, to round-off (about 1e-10 rad; near the shoulder singularity $q_1$ and $q_3$ individually carry round-off amplified by $1/|\sin q_2|$, as they do in `franka_ik_q7` itself).
+
+The kernel is selected at run time: eight lanes on AVX-512, four on AVX2 with FMA, and a plain `franka_ik_q7` loop on other CPUs and non-x86 targets. GCC builds use the four-lane kernel on AVX-512 machines unless compiled with AVX-512 enabled (e.g. `-march=native`), because GCC does not keep the eight-lane kernel in registers otherwise. Single core, GCC 15, Threadripper 9960X, relative to calling `franka_ik_q7` in a loop:
+
+| Build | `franka_ik_q7_batch` | `franka_ik_q7_sweep` |
+| :--- | :--- | :--- |
+| default (AVX2 kernel) | 2.6x | 2.9x |
+| `-march=native` (AVX-512 kernel) | 4.2x | 6.2x |
+
+<a id="franka_ik_q7_sweep"></a>
+#### `franka_ik_q7_sweep`
+
+```cpp
+void franka_ik_q7_sweep(const std::array<double, 3>& r,
+                        const std::array<double, 9>& ROE, std::size_t n,
+                        const double* q7,
+                        std::array<std::array<double, 7>, 8>* qsols,
+                        unsigned int* counts, const SolverTuning& tuning = {});
+```
+`franka_ik_q7_batch` with one pose for every sample: solves the pose at each of the `n` values `q7[i]`, e.g. to sample the self-motion. An invalid pose returns 0 rows for every sample.
 
 ---
 

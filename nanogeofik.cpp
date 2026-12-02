@@ -4704,3 +4704,559 @@ unsigned int franka_J_ik_swivel(const array<double, 3>& r,
     fill(qsols[i].begin(), qsols[i].end(), NAN);
   return 2 * minima.count;
 }
+
+// ============================================================================
+// Batched q7 solves
+// ============================================================================
+// franka_ik_q7() evaluated N samples at a time.  Every intermediate is a
+// GCC/Clang vector of one value per sample, so each stage of the construction
+// is whole-vector arithmetic by construction rather than by the loop
+// vectorizer's leave.  The kernel contains no ISA intrinsics; it is
+// instantiated eight lanes wide inside an AVX-512 function and four wide
+// inside an AVX2 one, and the public entry points pick one by CPU feature
+// detection, falling back to franka_ik_q7() per sample elsewhere.  (Not
+// target_clones: GCC 15 leaves the clones of this kernel mostly scalar.)
+//
+// Lanes never diverge: a lane whose chain does not assemble still runs the
+// arithmetic, and its rows are dropped at write-out.  Samples the fixed-width
+// arithmetic does not reproduce exactly -- invalid inputs, a q7 more than a
+// turn or so from zero, and joint angles past the one-turn wrap of
+// check_limits() -- are re-solved by franka_ik_q7() itself, so every sample
+// gets franka_ik_q7()'s result.  The fast sincos and the vector atan2 match
+// libm and nanogeofik_atan::atan2 to about an ulp, so the joints agree with
+// franka_ik_q7() to round-off.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define NANOGEOFIK_HAVE_Q7_LANES 1
+#endif
+
+#ifdef NANOGEOFIK_HAVE_Q7_LANES
+// Every vector helper is always inlined into a function compiled for its
+// width, so no vector crosses a call boundary and the compilers' notes that
+// their calling convention depends on the ISA do not apply.
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wpsabi"
+#else
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+#endif
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_elementwise_sqrt)
+#define NANOGEOFIK_LANES_HAVE_ELEMENTWISE_SQRT 1
+#endif
+#endif
+#define NANOGEOFIK_LANES_INLINE static inline __attribute__((always_inline))
+
+template <int N>
+struct Q7Lanes {
+  static constexpr int kLanes = N;
+  typedef double V __attribute__((vector_size(N * sizeof(double))));
+  typedef long long M __attribute__((vector_size(N * sizeof(long long))));
+
+  NANOGEOFIK_LANES_INLINE V splat(const double x) {
+    V v;
+    for (int k = 0; k < kLanes; ++k) v[k] = x;
+    return v;
+  }
+  NANOGEOFIK_LANES_INLINE M splat_bits(const long long x) {
+    M v;
+    for (int k = 0; k < kLanes; ++k) v[k] = x;
+    return v;
+  }
+  // m ? a : b, lane by lane; m lanes are all-ones or all-zeros.  GCC gets its
+  // native vector conditional: GCC 15 turns the bitwise blend into an
+  // AVX-512-only masked XOR and fails to compile the AVX2 kernel when the
+  // baseline ISA is AVX-512.
+  NANOGEOFIK_LANES_INLINE V select(const M& m, const V& a, const V& b) {
+#if defined(__GNUC__) && !defined(__clang__)
+    return m ? a : b;
+#else
+    return (V)((m & (M)a) | (~m & (M)b));
+#endif
+  }
+  NANOGEOFIK_LANES_INLINE M select(const M& m, const M& a, const M& b) {
+#if defined(__GNUC__) && !defined(__clang__)
+    return m ? a : b;
+#else
+    return (m & a) | (~m & b);
+#endif
+  }
+  NANOGEOFIK_LANES_INLINE V vabs(const V& x) {
+    return (V)((M)x & splat_bits(0x7fffffffffffffffLL));
+  }
+  NANOGEOFIK_LANES_INLINE V vcopysign(const V& magnitude, const V& sign) {
+    const M sign_bit =
+        splat_bits(static_cast<long long>(0x8000000000000000ULL));
+    return (V)(((M)magnitude & ~sign_bit) | ((M)sign & sign_bit));
+  }
+  // sqrt(|x|).  Every caller's argument is non-negative by construction up to
+  // round-off, as with the scalar code's max(0, x).  With the fabs lexically
+  // inside, GCC knows the call cannot set errno and emits the instruction.
+  NANOGEOFIK_LANES_INLINE V vsqrt_abs(const V& x) {
+#ifdef NANOGEOFIK_LANES_HAVE_ELEMENTWISE_SQRT
+    return __builtin_elementwise_sqrt(vabs(x));
+#else
+    V r;
+    for (int k = 0; k < kLanes; ++k) r[k] = sqrt(fabs(x[k]));
+    return r;
+#endif
+  }
+  NANOGEOFIK_LANES_INLINE unsigned lane_bits(const M& m) {
+    unsigned bits = 0;
+    for (int k = 0; k < kLanes; ++k)
+      bits |= static_cast<unsigned>(m[k] & 1) << k;
+    return bits;
+  }
+
+  struct Vec3 {
+    V x, y, z;
+  };
+  NANOGEOFIK_LANES_INLINE Vec3 cross(const Vec3& u, const Vec3& v) {
+    return {u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z,
+            u.x * v.y - u.y * v.x};
+  }
+  NANOGEOFIK_LANES_INLINE V dot(const Vec3& u, const Vec3& v) {
+    return u.x * v.x + u.y * v.y + u.z * v.z;
+  }
+  // triple_product(), in the same operation order.
+  NANOGEOFIK_LANES_INLINE V triple(const Vec3& v1, const Vec3& v2,
+                                   const Vec3& s) {
+    return (v1.y * v2.z - v2.y * v1.z) * s.x +
+           (v2.x * v1.z - v1.x * v2.z) * s.y +
+           (v1.x * v2.y - v2.x * v1.y) * s.z;
+  }
+
+  // nanogeofik_atan::atan2, lane by lane.
+  NANOGEOFIK_LANES_INLINE V vatan2(const V& y, const V& x) {
+    using namespace nanogeofik_atan;
+    const V ax = vabs(x);
+    const V ay = vabs(y);
+    const M steep = ax < ay;
+    const V num = select(steep, ax, ay);
+    const V den = select(steep, ay, ax);
+    M folded = num > splat(kTanPiOver8) * den;
+    const M halve = folded & (den > splat(1.0));
+    const V a = select(halve, splat(0.5) * num, num);
+    const V b = select(halve, splat(0.5) * den, den);
+    V u = select(folded, a - b, a) / select(folded, a + b, b);
+    const M degenerate = u != u;
+    u = select(degenerate, splat(0.0), u);
+    folded = select(degenerate, M(den != splat(0.0)), folded);
+    const V z = u * u;
+    const V w = z * z;
+    const V odd =
+        z * (splat(kA0) +
+             w * (splat(kA2) +
+                  w * (splat(kA4) +
+                       w * (splat(kA6) + w * (splat(kA8) + w * splat(kA10))))));
+    const V even =
+        w * (splat(kA1) +
+             w * (splat(kA3) +
+                  w * (splat(kA5) + w * (splat(kA7) + w * splat(kA9)))));
+    V r = u - u * (odd + even);
+    r = select(folded, (splat(kPiOver4Hi) + r) + splat(kPiOver4Lo), r);
+    r = select(steep, (splat(kPiOver2Hi) - r) + splat(kPiOver2Lo), r);
+    r = select((M)x < splat_bits(0), (splat(kPiHi) - r) + splat(kPiLo), r);
+    r = vcopysign(r, y);
+    return select((x != x) | (y != y), splat(NAN), r);
+  }
+
+  // nanogeofik_sincos::sincos, lane by lane.  Rounding to the nearest quadrant
+  // by adding 1.5 * 2^52 leaves k in the low bits of the sum, which avoids a
+  // float-to-integer conversion (undefined for the NaN lanes).  Exact for
+  // |x| < 6, which the caller guarantees for every lane it keeps.
+  NANOGEOFIK_LANES_INLINE void vsincos(const V& x, V& sin_out, V& cos_out) {
+    using namespace nanogeofik_sincos;
+    constexpr double kRoundShift = 6755399441055744.0;  // 1.5 * 2^52
+    const V shifted = x * splat(kTwoOverPi) + splat(kRoundShift);
+    const M k = (M)shifted;
+    const V kf = shifted - splat(kRoundShift);
+    const V r = (x - kf * splat(kPio2Hi)) - kf * splat(kPio2Lo);
+    const V z = r * r;
+    const V sp =
+        splat(kS1) +
+        z * (splat(kS2) +
+             z * (splat(kS3) +
+                  z * (splat(kS4) + z * (splat(kS5) + z * splat(kS6)))));
+    const V sr = r + r * z * sp;
+    const V cp =
+        splat(kC1) +
+        z * (splat(kC2) +
+             z * (splat(kC3) +
+                  z * (splat(kC4) + z * (splat(kC5) + z * splat(kC6)))));
+    const V cr = (splat(1.0) - splat(0.5) * z) + z * z * cp;
+    const M zero = splat_bits(0);
+    const M swap = (k & splat_bits(1)) != zero;
+    const M neg_sin = (k & splat_bits(2)) != zero;
+    const M neg_cos = ((k + splat_bits(1)) & splat_bits(2)) != zero;
+    const V s0 = select(swap, cr, sr);
+    const V c0 = select(swap, sr, cr);
+    sin_out = select(neg_sin, -s0, s0);
+    cos_out = select(neg_cos, -c0, c0);
+  }
+
+  // check_limits_impl() for one joint.  Values more than a turn from the
+  // midpoint need its cold atan2 path; they are flagged in `scalar` instead.
+  NANOGEOFIK_LANES_INLINE V limit(const V& q_in, const JointLimits& limits,
+                                  const int j, const bool check_bounds,
+                                  M& scalar) {
+    const double middle = limits.middle[j];
+    V centered = middle == 0.0 ? q_in : q_in - splat(middle);
+    scalar |= vabs(centered) > splat(3.0 * PI);
+    centered = select(centered > splat(PI), centered - splat(TWO_PI), centered);
+    centered =
+        select(centered < splat(-PI), centered + splat(TWO_PI), centered);
+    V q = middle == 0.0 ? centered : splat(middle) + centered;
+    if (check_bounds) {
+      const double lower = limits.lower[j];
+      const double upper = limits.upper[j];
+      const V low =
+          select(q >= splat(lower - JOINT_LIMIT_TOL), splat(lower), splat(NAN));
+      const V high =
+          select(q <= splat(upper + JOINT_LIMIT_TOL), splat(upper), splat(NAN));
+      q = select(q < splat(lower), low, select(q > splat(upper), high, q));
+    }
+    return q;
+  }
+
+  struct Poses {
+    Vec3 r, i_E, j_E, k_E;
+  };
+
+  NANOGEOFIK_LANES_INLINE void load_pose(Poses& p, const int k,
+                                         const array<double, 3>& r,
+                                         const array<double, 9>& ROE) {
+    p.r.x[k] = r[0];
+    p.r.y[k] = r[1];
+    p.r.z[k] = r[2];
+    p.i_E.x[k] = ROE[0];
+    p.i_E.y[k] = ROE[3];
+    p.i_E.z[k] = ROE[6];
+    p.j_E.x[k] = ROE[1];
+    p.j_E.y[k] = ROE[4];
+    p.j_E.z[k] = ROE[7];
+    p.k_E.x[k] = ROE[2];
+    p.k_E.y[k] = ROE[5];
+    p.k_E.z[k] = ROE[8];
+  }
+
+  // Solves `count` samples: lane k is pose (r[k * stride], ROE[k * stride]) at
+  // q7[k].  Bit k of `scalar_lanes` hands lane k to franka_ik_q7() outright.
+  NANOGEOFIK_LANES_INLINE void solve_chunk(
+      const Poses& p, const double* q7_in, const int count,
+      const unsigned scalar_lanes, const array<double, 3>* r_in,
+      const array<double, 9>* ROE_in, const size_t stride,
+      array<array<double, 7>, 8>* qsols, unsigned int* counts,
+      const SolverTuning& tuning) {
+    V q7;
+    M scalar;
+    for (int k = 0; k < kLanes; ++k) {
+      q7[k] = q7_in[k < count ? k : 0];
+      scalar[k] = (scalar_lanes >> k) & 1 ? -1 : 0;
+    }
+    const V delta = splat(PI / 4.0) - q7;
+    // The fast sincos reduces exactly only on the range joint 7 can reach.
+    scalar |= ~(vabs(delta) < splat(6.0));
+    V c, s;
+    vsincos(delta, s, c);
+    const Vec3 i6 = {c * p.i_E.x + s * p.j_E.x, c * p.i_E.y + s * p.j_E.y,
+                     c * p.i_E.z + s * p.j_E.z};
+    const Vec3 s6 = {c * p.j_E.x - s * p.i_E.x, c * p.j_E.y - s * p.i_E.y,
+                     c * p.j_E.z - s * p.i_E.z};
+    const Vec3 r6 = {
+        p.r.x - splat(dE) * p.k_E.x - splat(a7) * i6.x,
+        p.r.y - splat(dE) * p.k_E.y - splat(a7) * i6.y,
+        p.r.z - splat(d1) - splat(dE) * p.k_E.z - splat(a7) * i6.z};
+    const V l = vsqrt_abs(dot(r6, r6));
+    const V cos_raw = (splat(b1 * b1) - l * l - splat(b2 * b2)) /
+                      (splat(-2.0) * l * splat(b2));
+    const M triangle_ok = ~(vabs(cos_raw) > splat(kTrigDomainLimit));
+    const V cos_actmp =
+        select(cos_raw > splat(1.0), splat(1.0),
+               select(cos_raw < splat(-1.0), splat(-1.0), cos_raw));
+    const V sin_actmp = vsqrt_abs(splat(1.0) - cos_actmp * cos_actmp);
+    const Vec3 k_C = {-r6.x / l, -r6.y / l, -r6.z / l};
+    Vec3 i_C = cross(k_C, s6);
+    const V i_C_norm = vsqrt_abs(dot(i_C, i_C));
+    i_C = {i_C.x / i_C_norm, i_C.y / i_C_norm, i_C.z / i_C_norm};
+    const Vec3 j_C = cross(k_C, i_C);
+    const V ry = dot(s6, j_C);
+    const V rz = dot(s6, k_C);
+
+    const bool use_limits = tuning.limit_preset != LimitPreset::None;
+    const JointLimits& limits = resolve_limits(tuning);
+    const bool check_bounds = tuning.check_joint_limits;
+    const V q7_out =
+        use_limits ? limit(q7, limits, 6, check_bounds, scalar) : q7;
+    const double q1_sing = tuning.q1_sing;
+    const array<double, 3> s2_sing = shoulder_axis_from_q1(q1_sing);
+
+    // Arm 2 * elbow + cone: q[arm] holds joints 1..6 of its first shoulder
+    // assembly, flipped[arm] joints 1..3 of the other, limits applied.
+    V q[4][6];
+    V flipped[4][3];
+    // The elbow-down assembly only inside d3+d5 < l < b1+b2; see
+    // franka_ik_q7().
+    const M window = (splat(d3 + d5) < l) & (l < splat(b1 + b2));
+    const unsigned live = lane_bits(triangle_ok & ~scalar);
+    M elbow_ok[2] = {~splat_bits(0), window};
+    const int n_elbows = (lane_bits(window) & live) ? 2 : 1;
+    for (int elbow = 0; elbow < n_elbows; ++elbow) {
+      const V branch_sin = elbow == 0 ? sin_actmp : -sin_actmp;
+      const V sa2 =
+          splat(sin_beta2) * cos_actmp + splat(cos_beta2) * branch_sin;
+      const V ca2 =
+          splat(cos_beta2) * cos_actmp - splat(sin_beta2) * branch_sin;
+      const V sin_raw = -rz * ca2 / (ry * sa2);
+      elbow_ok[elbow] &= ~(vabs(sin_raw) > splat(kTrigDomainLimit));
+      const V sin_gamma =
+          select(sin_raw > splat(1.0), splat(1.0),
+                 select(sin_raw < splat(-1.0), splat(-1.0), sin_raw));
+      const V cos_gamma = vsqrt_abs(splat(1.0) - sin_gamma * sin_gamma);
+      const V v0 = -sa2 * cos_gamma;
+      const V v1 = -sa2 * sin_gamma;
+      const V v2 = -ca2;
+      Vec3 s5 = {i_C.x * v0 + j_C.x * v1 + k_C.x * v2,
+                 i_C.y * v0 + j_C.y * v1 + k_C.y * v2,
+                 i_C.z * v0 + j_C.z * v1 + k_C.z * v2};
+      const V inverse_s4_norm = splat(1.0) / (l * vabs(sa2));
+      for (int cone = 0; cone < 2; ++cone) {
+        if (cone == 1) {
+          // The other cone solution: s5 with its i_C component negated.
+          const V t = splat(2.0) * sa2 * cos_gamma;
+          s5 = {s5.x + t * i_C.x, s5.y + t * i_C.y, s5.z + t * i_C.z};
+        }
+        Vec3 s4 = cross(s5, r6);
+        s4 = {s4.x * inverse_s4_norm, s4.y * inverse_s4_norm,
+              s4.z * inverse_s4_norm};
+        Vec3 r4 = cross(s5, s4);
+        r4 = {r6.x - splat(d5) * s5.x + splat(a5) * r4.x,
+              r6.y - splat(d5) * s5.y + splat(a5) * r4.y,
+              r6.z - splat(d5) * s5.z + splat(a5) * r4.z};
+        // rotate_by_beta1_scaled().
+        const V one_minus_ct_dot = splat(1.0 - cos_beta1) * dot(s4, r4);
+        const Vec3 s3 = {(splat(cos_beta1) * r4.x +
+                          splat(sin_beta1) * (s4.y * r4.z - s4.z * r4.y) +
+                          one_minus_ct_dot * s4.x) *
+                             splat(inv_b1),
+                         (splat(cos_beta1) * r4.y +
+                          splat(sin_beta1) * (s4.z * r4.x - s4.x * r4.z) +
+                          one_minus_ct_dot * s4.y) *
+                             splat(inv_b1),
+                         (splat(cos_beta1) * r4.z +
+                          splat(sin_beta1) * (s4.x * r4.y - s4.y * r4.x) +
+                          one_minus_ct_dot * s4.z) *
+                             splat(inv_b1)};
+        // shoulder_axis_from_s3(), or the q1_sing fallback.
+        const V horizontal = s3.y * s3.y + s3.x * s3.x;
+        const M regular =
+            horizontal > splat(SHOULDER_SING_TOL * SHOULDER_SING_TOL);
+        const V inverse = splat(1.0) / vsqrt_abs(horizontal);
+        const Vec3 s2 = {select(regular, -s3.y * inverse, splat(s2_sing[0])),
+                         select(regular, s3.x * inverse, splat(s2_sing[1])),
+                         splat(0.0)};
+        // q_from_axes().
+        const Vec3 minus_s2 = {-s2.x, -s2.y, -s2.z};
+        const Vec3 minus_s5 = {-s5.x, -s5.y, -s5.z};
+        const Vec3 axis_y = {splat(0.0), splat(1.0), splat(0.0)};
+        const Vec3 axis_z = {splat(0.0), splat(0.0), splat(1.0)};
+        const int arm = 2 * elbow + cone;
+        V* qa = q[arm];
+        qa[0] = vatan2(triple(axis_y, s2, axis_z), dot(axis_y, s2));
+        qa[1] = vatan2(triple(axis_z, s3, s2), dot(axis_z, s3));
+        qa[2] = vatan2(triple(minus_s2, s4, s3), dot(minus_s2, s4));
+        qa[3] = vatan2(triple(s3, s5, s4), dot(s3, s5));
+        qa[4] = vatan2(triple(s4, s6, s5), dot(s4, s6));
+        qa[5] = vatan2(triple(minus_s5, p.k_E, s6), dot(minus_s5, p.k_E));
+        // q_from_flipped_shoulder().
+        V* qb = flipped[arm];
+        qb[0] =
+            select(qa[0] > splat(0.0), qa[0] - splat(PI), qa[0] + splat(PI));
+        qb[1] = -qa[1];
+        qb[2] =
+            select(qa[2] > splat(0.0), qa[2] - splat(PI), qa[2] + splat(PI));
+        if (use_limits) {
+          for (int j = 0; j < 6; ++j)
+            qa[j] = limit(qa[j], limits, j, check_bounds, scalar);
+          for (int j = 0; j < 3; ++j)
+            qb[j] = limit(qb[j], limits, j, check_bounds, scalar);
+        }
+      }
+    }
+
+    // Write-out in franka_ik_q7()'s row order.
+    const unsigned to_scalar = lane_bits(scalar);
+    const unsigned triangle = lane_bits(triangle_ok);
+    const unsigned elbow_bits[2] = {
+        lane_bits(elbow_ok[0]), n_elbows == 2 ? lane_bits(elbow_ok[1]) : 0u};
+    for (int k = 0; k < count; ++k) {
+      array<array<double, 7>, 8>& out = qsols[k];
+      if ((to_scalar >> k) & 1) {
+        counts[k] = franka_ik_q7(r_in[k * stride], ROE_in[k * stride], q7_in[k],
+                                 out, tuning);
+        continue;
+      }
+      unsigned int n_rows = 0;
+      if ((triangle >> k) & 1) {
+        for (int elbow = 0; elbow < 2; ++elbow) {
+          if (!((elbow_bits[elbow] >> k) & 1)) continue;
+          for (int cone = 0; cone < 2; ++cone) {
+            const V* qa = q[2 * elbow + cone];
+            const V* qb = flipped[2 * elbow + cone];
+            out[n_rows++] = {qa[0][k], qa[1][k], qa[2][k], qa[3][k],
+                             qa[4][k], qa[5][k], q7_out[k]};
+            out[n_rows++] = {qb[0][k], qb[1][k], qb[2][k], qa[3][k],
+                             qa[4][k], qa[5][k], q7_out[k]};
+          }
+        }
+      }
+      for (unsigned int i = n_rows; i < 8; i++)
+        fill(out[i].begin(), out[i].end(), NAN);
+      counts[k] = n_rows;
+    }
+  }
+};
+
+template <int N>
+NANOGEOFIK_LANES_INLINE void q7_batch_lanes(
+    const size_t n, const array<double, 3>* r, const array<double, 9>* ROE,
+    const double* q7, array<array<double, 7>, 8>* qsols, unsigned int* counts,
+    const SolverTuning& tuning) {
+  typedef Q7Lanes<N> L;
+  for (size_t base = 0; base < n; base += N) {
+    const int count = n - base < size_t(N) ? static_cast<int>(n - base) : N;
+    typename L::Poses poses;
+    unsigned scalar_lanes = 0;
+    for (int k = 0; k < N; ++k) {
+      const size_t i = base + (k < count ? k : 0);
+      L::load_pose(poses, k, r[i], ROE[i]);
+      // q7 itself is checked in the kernel's range test.
+      if (!valid_ik_input(r[i], ROE[i], 0.0)) scalar_lanes |= 1u << k;
+    }
+    L::solve_chunk(poses, q7 + base, count, scalar_lanes, r + base, ROE + base,
+                   1, qsols + base, counts + base, tuning);
+  }
+}
+
+template <int N>
+NANOGEOFIK_LANES_INLINE void q7_sweep_lanes(const array<double, 3>& r,
+                                            const array<double, 9>& ROE,
+                                            const size_t n, const double* q7,
+                                            array<array<double, 7>, 8>* qsols,
+                                            unsigned int* counts,
+                                            const SolverTuning& tuning) {
+  typedef Q7Lanes<N> L;
+  typename L::Poses poses;
+  for (int k = 0; k < N; ++k) L::load_pose(poses, k, r, ROE);
+  for (size_t base = 0; base < n; base += N) {
+    const int count = n - base < size_t(N) ? static_cast<int>(n - base) : N;
+    L::solve_chunk(poses, q7 + base, count, 0u, &r, &ROE, 0, qsols + base,
+                   counts + base, tuning);
+  }
+}
+
+// The eight-lane kernel needs 512-bit registers.  GCC provides them inside a
+// target("avx512f") function only when the baseline ISA has them as well;
+// otherwise it scalarizes the kernel's comparisons, which makes it slower
+// than the four-lane kernel.  So GCC builds use the AVX2 kernel on AVX-512
+// machines unless compiled for AVX-512 outright.
+#if defined(__clang__) || defined(__AVX512F__)
+#define NANOGEOFIK_Q7_HAVE_AVX512 1
+#endif
+
+#ifdef NANOGEOFIK_Q7_HAVE_AVX512
+#define NANOGEOFIK_Q7_AVX512 \
+  __attribute__((target("avx512f,avx512dq,avx512vl,avx2,fma"), noinline))
+NANOGEOFIK_Q7_AVX512 static void q7_batch_avx512(
+    const size_t n, const array<double, 3>* r, const array<double, 9>* ROE,
+    const double* q7, array<array<double, 7>, 8>* qsols, unsigned int* counts,
+    const SolverTuning& tuning) {
+  q7_batch_lanes<8>(n, r, ROE, q7, qsols, counts, tuning);
+}
+NANOGEOFIK_Q7_AVX512 static void q7_sweep_avx512(
+    const array<double, 3>& r, const array<double, 9>& ROE, const size_t n,
+    const double* q7, array<array<double, 7>, 8>* qsols, unsigned int* counts,
+    const SolverTuning& tuning) {
+  q7_sweep_lanes<8>(r, ROE, n, q7, qsols, counts, tuning);
+}
+#endif
+
+#define NANOGEOFIK_Q7_AVX2 __attribute__((target("avx2,fma"), noinline))
+NANOGEOFIK_Q7_AVX2 static void q7_batch_avx2(
+    const size_t n, const array<double, 3>* r, const array<double, 9>* ROE,
+    const double* q7, array<array<double, 7>, 8>* qsols, unsigned int* counts,
+    const SolverTuning& tuning) {
+  q7_batch_lanes<4>(n, r, ROE, q7, qsols, counts, tuning);
+}
+NANOGEOFIK_Q7_AVX2 static void q7_sweep_avx2(const array<double, 3>& r,
+                                             const array<double, 9>& ROE,
+                                             const size_t n, const double* q7,
+                                             array<array<double, 7>, 8>* qsols,
+                                             unsigned int* counts,
+                                             const SolverTuning& tuning) {
+  q7_sweep_lanes<4>(r, ROE, n, q7, qsols, counts, tuning);
+}
+
+// 2 for the eight-lane kernel, 1 for the four-lane one, 0 for neither.
+static int q7_lanes_isa() {
+  static const int isa = [] {
+    __builtin_cpu_init();
+#ifdef NANOGEOFIK_Q7_HAVE_AVX512
+    if (__builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512dq") &&
+        __builtin_cpu_supports("avx512vl"))
+      return 2;
+#endif
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+      return 1;
+    return 0;
+  }();
+  return isa;
+}
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+// GCC issues its -Wpsabi notes while generating code, after the whole file
+// has been read, so its suppression stays in force to the end of the file.
+#endif  // NANOGEOFIK_HAVE_Q7_LANES
+
+void franka_ik_q7_batch(const size_t n, const array<double, 3>* r,
+                        const array<double, 9>* ROE, const double* q7,
+                        array<array<double, 7>, 8>* qsols, unsigned int* counts,
+                        const SolverTuning& tuning) {
+#ifdef NANOGEOFIK_HAVE_Q7_LANES
+  switch (q7_lanes_isa()) {
+#ifdef NANOGEOFIK_Q7_HAVE_AVX512
+    case 2:
+      return q7_batch_avx512(n, r, ROE, q7, qsols, counts, tuning);
+#endif
+    case 1:
+      return q7_batch_avx2(n, r, ROE, q7, qsols, counts, tuning);
+  }
+#endif
+  for (size_t i = 0; i < n; ++i)
+    counts[i] = franka_ik_q7(r[i], ROE[i], q7[i], qsols[i], tuning);
+}
+
+void franka_ik_q7_sweep(const array<double, 3>& r, const array<double, 9>& ROE,
+                        const size_t n, const double* q7,
+                        array<array<double, 7>, 8>* qsols, unsigned int* counts,
+                        const SolverTuning& tuning) {
+  if (!valid_ik_input(r, ROE, 0.0)) {
+    for (size_t i = 0; i < n; ++i) counts[i] = reject_input(qsols[i]);
+    return;
+  }
+#ifdef NANOGEOFIK_HAVE_Q7_LANES
+  switch (q7_lanes_isa()) {
+#ifdef NANOGEOFIK_Q7_HAVE_AVX512
+    case 2:
+      return q7_sweep_avx512(r, ROE, n, q7, qsols, counts, tuning);
+#endif
+    case 1:
+      return q7_sweep_avx2(r, ROE, n, q7, qsols, counts, tuning);
+  }
+#endif
+  for (size_t i = 0; i < n; ++i)
+    counts[i] = franka_ik_q7(r, ROE, q7[i], qsols[i], tuning);
+}
