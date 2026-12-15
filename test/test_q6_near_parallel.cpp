@@ -76,7 +76,8 @@ bool check(const Pose& p, double q6, const Q* source) {
     if (rows[i][5] != q6) fail("q6 differs from the request", q6, rows[i][5]);
     if (i < nj) {
       for (int j = 0; j < 7; ++j)
-        if (jrows[i][j] != rows[i][j]) {
+        // The separately compiled closed forms can differ by round-off.
+        if (!(std::abs(jrows[i][j] - rows[i][j]) <= (j == 5 ? 0.0 : 1e-15))) {
           fail("J variant row differs", q6, jrows[i][j] - rows[i][j]);
           break;
         }

@@ -80,10 +80,7 @@ int main() {
     std::cout << (preset == LimitPreset::Panda ? "Panda" : "FR3")
               << ": arms with q7 on its limit missed: " << missed
               << " / 4000\n";
-    // About half were missed before. A few remain, all with |q5| < 0.1,
-    // where the quartic is nearly degenerate and the root scanner can lose
-    // a root sitting on the window edge.
-    if (missed > 10) failures += missed;
+    failures += missed;
   }
 
   // 2. Near the flat elbow, the two variants return the same rows.

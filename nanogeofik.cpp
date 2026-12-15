@@ -105,11 +105,9 @@ static bool clamp_trig_roundoff(double& value) {
   return true;
 }
 
-// A reconstructed joint angle can land a few ulps outside an inclusive hardware
-// limit even when the source configuration lies exactly on that limit. Keep the
-// tolerance far below any mechanically meaningful angle and clamp only that
-// round-off-sized overshoot back to the boundary.
-constexpr double JOINT_LIMIT_TOL = 1e-10;
+// Near a singularity, reconstruction can amplify round-off to several
+// nanoradians at an inclusive stop. Always return the stop itself.
+constexpr double JOINT_LIMIT_TOL = 5e-9;
 constexpr double TWO_PI = 2.0 * PI;
 
 // Band of the swivel solver's error, as an angle, within which a local
@@ -1619,12 +1617,14 @@ static inline unsigned int franka_ik_q6_assemble(
 
 // Near the wrist-parallel configurations (q6 near 0 or pi) neither
 // construction is exact. The closed form cancels O(a7/sin(q6)) terms, so its
-// rows drift off the pose by up to ~1e-3 m for |sin(q6)| ~ 1e-7 and ~3e-10 m
-// at the band edge; the parallel construction pins q6 to exactly 0 or pi. In
-// this band every assembled arm is polished by Gauss-Newton on the six free
+// rows drift off the pose by up to ~1e-3 m for |sin(q6)| ~ 1e-7 and round-off
+// can move a joint past a stop even at |sin(q6)| near 0.008. The parallel
+// construction pins q6 to exactly 0 or pi. In the inner band every
+// assembled arm is polished by Gauss-Newton on the six free
 // joints with q6 held at the request, and arms that do not converge onto the
 // pose are dropped.
 constexpr double Q6_POLISH_BAND = 3e-3;
+constexpr double Q6_STOP_BAND = 1e-2;
 // A polished arm reproduces the pose to this (max abs entry of the pose
 // matrix difference, metres or unitless).
 constexpr double POLISH_ACCEPT_TOL = 1e-12;
@@ -1698,6 +1698,29 @@ static NANOGEOFIK_NOINLINE unsigned int q6_near_parallel(
   array<array<double, 7>, 8> assembled;
   unsigned int n_seeds =
       franka_ik_q6_assemble(r_ES_O, ROE, q6, sg1, cos_q6, assembled, unchecked);
+  // Outside the inner band the pose is accurate, but cancellation can
+  // still push a reconstructed joint across a stop. Only pay for Newton
+  // when a wrapped joint is within a microradian of a boundary.
+  if (fabs(sg1) >= Q6_POLISH_BAND) {
+    bool near_stop = false;
+    if (tuning.check_joint_limits && tuning.limit_preset != LimitPreset::None) {
+      const JointLimits& limits = resolve_limits(tuning);
+      SolverTuning wrap = tuning;
+      wrap.check_joint_limits = false;
+      for (unsigned int k = 0; k < n_seeds && !near_stop; ++k) {
+        auto q = assembled[k];
+        check_limits(q, 7, wrap);
+        for (int j = 0; j < 7; ++j)
+          if (j != 5 && (fabs(q[j] - limits.lower[j]) < 1e-6 ||
+                         fabs(q[j] - limits.upper[j]) < 1e-6))
+            near_stop = true;
+      }
+    }
+    if (!near_stop) {
+      rows = assembled;
+      return n_seeds;
+    }
+  }
   for (unsigned int k = 0; k < n_seeds; ++k) seeds[k] = assembled[k];
   if (sg1 != 0.0 && sg1 * sg1 < WRIST_PARALLEL_TOL * WRIST_PARALLEL_TOL) {
     const unsigned int n_closed = franka_ik_q6_assemble(
@@ -1994,7 +2017,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
   const array<double, 9>& ROE = orthonormalized_rotation(ROE_in, ROE_repaired);
   const double sg1 = sin(q6);  // sin(pi-q6)
   const double cos_q6 = cos(q6);
-  if (fabs(sg1) < Q6_POLISH_BAND) {
+  if (fabs(sg1) < Q6_STOP_BAND) {
     const unsigned int n = q6_near_parallel(r_ES_O, ROE, q6, sg1, cos_q6,
                                             qsols, tuning);
     for (unsigned int k = 0; k < n; ++k) check_limits(qsols[k], 7, tuning);
@@ -2616,19 +2639,23 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
       const double sin_u = sign == 0 ? abs_sin_u : -abs_sin_u;
       const double cos_d = cos_psi * w - sin_psi * sin_u;
       const double sin_d = sin_psi * w + cos_psi * sin_u;
-      // Bring the candidate into the sweep window (its width is below 2*pi,
-      // so the representative is unique). The window is closed, with the
-      // round-off allowance check_limits() clamps back to the boundary: an
-      // arm with q7 exactly on its limit is a solution. Wrap relative to the
-      // widened bound, or a root a few ulps below d_lo lands a turn above.
-      double delta = nanogeofik_atan::atan2(sin_d, cos_d);
-      delta -= TWO_PI * std::floor((delta - (d_lo - JOINT_LIMIT_TOL)) / TWO_PI);
-      if (!(delta <= d_hi + JOINT_LIMIT_TOL)) continue;
       double f_pair[2];
       bool valid_pair[2];
       double l_at_delta;
       q5_residual_pair(ctx, cos_d, sin_d, f_pair, valid_pair, l_at_delta);
       const bool at_edge = q5_near_window_edge(l_at_delta);
+      // Reject extraneous signs before computing the angle. Invalid
+      // assemblies near the triangle edge still get a recovery attempt.
+      if (!at_edge &&
+          !(valid_pair[0] && fabs(f_pair[0]) < Q5_ROOT_CANDIDATE_TOL) &&
+          !(valid_pair[1] && fabs(f_pair[1]) < Q5_ROOT_CANDIDATE_TOL))
+        continue;
+      // Near |w| = 1 the quartic seed loses angular precision. Allow it
+      // to start outside the window and check the refined root below.
+      constexpr double seed_margin = 1e-4;
+      double delta = nanogeofik_atan::atan2(sin_d, cos_d);
+      delta -= TWO_PI * std::floor((delta - (d_lo - seed_margin)) / TWO_PI);
+      if (!(delta <= d_hi + seed_margin)) continue;
       for (unsigned int branch = 0; branch < 2; ++branch) {
         double start = delta;
         double start_cos = cos_d, start_sin = sin_d;
@@ -2678,7 +2705,16 @@ static unsigned int find_q5_roots(const array<double, 3>& i_E_O,
       }
     }
   }
-  return n_roots;
+  unsigned int kept = 0;
+  for (unsigned int i = 0; i < n_roots; ++i) {
+    // With a full-turn custom window the widened seed can wrap past d_lo.
+    if (roots[i].delta < d_lo - JOINT_LIMIT_TOL) roots[i].delta += TWO_PI;
+    if (roots[i].delta > d_hi + JOINT_LIMIT_TOL) roots[i].delta -= TWO_PI;
+    if (roots[i].delta >= d_lo - JOINT_LIMIT_TOL &&
+        roots[i].delta <= d_hi + JOINT_LIMIT_TOL)
+      roots[kept++] = roots[i];
+  }
+  return kept;
 }
 
 // Assembles the arm geometry at a root: wrist axes from delta, frame C, the
@@ -5719,7 +5755,7 @@ unsigned int franka_J_ik_q6(const array<double, 3>& r,
   const double cos_q6 = cos(q6);
   // Near parallel, polish the arms (see q6_near_parallel()) and take the
   // Jacobians of the polished arms.
-  if (fabs(sg1) < Q6_POLISH_BAND) {
+  if (fabs(sg1) < Q6_STOP_BAND) {
     array<array<double, 7>, 8> rows;
     const unsigned int n =
         q6_near_parallel(r_ES_O, ROE, q6, sg1, cos_q6, rows, tuning);
