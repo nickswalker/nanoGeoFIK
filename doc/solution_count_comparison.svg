@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-labelledby="title description">
   <title id="title">Returned-solution distribution</title>
-  <desc id="description">Horizontal box-and-whisker plot comparing the number of inverse-kinematics solutions returned for nanoGeoFIK and four alternative solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges (measured in log space on logarithmic axes). Higher counts are not intrinsically better because solvers enumerate different branches of the redundant arm.</desc>
+  <desc id="description">Horizontal box-and-whisker plot comparing the number of inverse-kinematics solutions returned for nanoGeoFIK and four alternative solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges (measured in log space on logarithmic axes). Higher counts are not intrinsically better because solvers enumerate different branches of the redundant arm. The benchmark uses 5,015 targets on a Threadripper 9960X.</desc>
   <style>
     text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #253044; }
     .background { fill: #ffffff; }
@@ -49,35 +49,35 @@
   <line x1="306.7" y1="128" x2="306.7" y2="128" class="whisker-primary"/>
   <line x1="306.7" y1="120" x2="306.7" y2="136" class="whisker-primary"/>
   <line x1="306.7" y1="120" x2="306.7" y2="136" class="whisker-primary"/>
-  <rect x="305.2" y="112" width="3.0" height="32" rx="2" class="box-primary"/>
+  <rect x="305.2" y="112" width="3.0" height="32" rx="1.5" class="box-primary"/>
   <line x1="306.7" y1="112" x2="306.7" y2="144" class="median-primary"/>
   <text x="235" y="137" text-anchor="end" class="value">4</text>
   <text x="42" y="207" class="label">PandaPy IK</text>
   <line x1="265.0" y1="198" x2="306.7" y2="198" class="whisker"/>
   <line x1="265.0" y1="190" x2="265.0" y2="206" class="whisker"/>
   <line x1="306.7" y1="190" x2="306.7" y2="206" class="whisker"/>
-  <rect x="285.8" y="182" width="20.8" height="32" rx="3" class="box"/>
+  <rect x="285.8" y="182" width="20.8" height="32" rx="3.0" class="box"/>
   <line x1="285.8" y1="182" x2="285.8" y2="214" class="median"/>
   <text x="235" y="207" text-anchor="end" class="value">2</text>
   <text x="42" y="277" class="label">FrankIK</text>
   <line x1="265.0" y1="268" x2="306.7" y2="268" class="whisker"/>
   <line x1="265.0" y1="260" x2="265.0" y2="276" class="whisker"/>
   <line x1="306.7" y1="260" x2="306.7" y2="276" class="whisker"/>
-  <rect x="285.8" y="252" width="20.8" height="32" rx="3" class="box"/>
+  <rect x="285.8" y="252" width="20.8" height="32" rx="3.0" class="box"/>
   <line x1="285.8" y1="252" x2="285.8" y2="284" class="median"/>
   <text x="235" y="277" text-anchor="end" class="value">2</text>
   <text x="42" y="347" class="label">GeoFIK</text>
   <line x1="306.7" y1="338" x2="306.7" y2="338" class="whisker"/>
   <line x1="306.7" y1="330" x2="306.7" y2="346" class="whisker"/>
   <line x1="306.7" y1="330" x2="306.7" y2="346" class="whisker"/>
-  <rect x="305.2" y="322" width="3.0" height="32" rx="2" class="box"/>
+  <rect x="305.2" y="322" width="3.0" height="32" rx="1.5" class="box"/>
   <line x1="306.7" y1="322" x2="306.7" y2="354" class="median"/>
   <text x="235" y="347" text-anchor="end" class="value">4</text>
   <text x="42" y="417" class="label">SSIK (unseeded)</text>
   <line x1="265.0" y1="408" x2="890.0" y2="408" class="whisker"/>
   <line x1="265.0" y1="400" x2="265.0" y2="416" class="whisker"/>
   <line x1="890.0" y1="400" x2="890.0" y2="416" class="whisker"/>
-  <rect x="369.2" y="392" width="208.3" height="32" rx="3" class="box"/>
+  <rect x="369.2" y="392" width="208.3" height="32" rx="3.0" class="box"/>
   <line x1="452.5" y1="392" x2="452.5" y2="424" class="median"/>
   <text x="235" y="417" text-anchor="end" class="value">18</text>
   <line x1="265.0" y1="466" x2="890.0" y2="466" class="axis"/>

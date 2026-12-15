@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="990" viewBox="0 0 960 990" role="img" aria-labelledby="title description">
   <title id="title">Numerical accuracy comparison</title>
-  <desc id="description">Three-panel logarithmic box-and-whisker plot comparing end-effector position residual, end-effector orientation residual, and best-match joint error for nanoGeoFIK and four alternative inverse-kinematics solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges (measured in log space on logarithmic axes). Lower is better.</desc>
+  <desc id="description">Three-panel logarithmic box-and-whisker plot comparing end-effector position residual, end-effector orientation residual, and best-match joint error for nanoGeoFIK and four alternative inverse-kinematics solvers. Boxes span the first to third quartiles, center lines mark medians, and whiskers extend to the furthest points within 1.5 interquartile ranges (measured in log space on logarithmic axes). Lower is better. The benchmark uses 5,015 targets on a Threadripper 9960X.</desc>
   <style>
     text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #253044; }
     .background { fill: #ffffff; }
@@ -53,35 +53,35 @@
   <line x1="322.8" y1="128" x2="428.3" y2="128" class="whisker-primary"/>
   <line x1="322.8" y1="120" x2="322.8" y2="136" class="whisker-primary"/>
   <line x1="428.3" y1="120" x2="428.3" y2="136" class="whisker-primary"/>
-  <rect x="362.7" y="112" width="26.9" height="32" rx="3" class="box-primary"/>
+  <rect x="362.7" y="112" width="26.9" height="32" rx="3.0" class="box-primary"/>
   <line x1="376.6" y1="112" x2="376.6" y2="144" class="median-primary"/>
   <text x="235" y="137" text-anchor="end" class="value">1.78e−16</text>
   <text x="42" y="177" class="label">PandaPy IK</text>
   <line x1="696.1" y1="168" x2="822.2" y2="168" class="whisker"/>
   <line x1="696.1" y1="160" x2="696.1" y2="176" class="whisker"/>
   <line x1="822.2" y1="160" x2="822.2" y2="176" class="whisker"/>
-  <rect x="709.7" y="152" width="45.1" height="32" rx="3" class="box"/>
+  <rect x="709.7" y="152" width="45.1" height="32" rx="3.0" class="box"/>
   <line x1="714.8" y1="152" x2="714.8" y2="184" class="median"/>
   <text x="235" y="177" text-anchor="end" class="value">1.09e−12</text>
   <text x="42" y="217" class="label">FrankIK</text>
   <line x1="696.1" y1="208" x2="813.2" y2="208" class="whisker"/>
   <line x1="696.1" y1="200" x2="696.1" y2="216" class="whisker"/>
   <line x1="813.2" y1="200" x2="813.2" y2="216" class="whisker"/>
-  <rect x="709.6" y="192" width="41.5" height="32" rx="3" class="box"/>
+  <rect x="709.6" y="192" width="41.5" height="32" rx="3.0" class="box"/>
   <line x1="714.6" y1="192" x2="714.6" y2="224" class="median"/>
   <text x="235" y="217" text-anchor="end" class="value">1.09e−12</text>
   <text x="42" y="257" class="label">GeoFIK</text>
   <line x1="318.0" y1="248" x2="417.0" y2="248" class="whisker"/>
   <line x1="318.0" y1="240" x2="318.0" y2="256" class="whisker"/>
   <line x1="417.0" y1="240" x2="417.0" y2="256" class="whisker"/>
-  <rect x="358.3" y="232" width="26.9" height="32" rx="3" class="box"/>
+  <rect x="358.3" y="232" width="26.9" height="32" rx="3.0" class="box"/>
   <line x1="369.9" y1="232" x2="369.9" y2="264" class="median"/>
   <text x="235" y="257" text-anchor="end" class="value">1.49e−16</text>
   <text x="42" y="297" class="label">SSIK (unseeded)</text>
   <line x1="337.9" y1="288" x2="472.2" y2="288" class="whisker"/>
   <line x1="337.9" y1="280" x2="337.9" y2="296" class="whisker"/>
   <line x1="472.2" y1="280" x2="472.2" y2="296" class="whisker"/>
-  <rect x="387.8" y="272" width="33.8" height="32" rx="3" class="box"/>
+  <rect x="387.8" y="272" width="33.8" height="32" rx="3.0" class="box"/>
   <line x1="404.5" y1="272" x2="404.5" y2="304" class="median"/>
   <text x="235" y="297" text-anchor="end" class="value">3.65e−16</text>
   <line x1="265.0" y1="316" x2="890.0" y2="316" class="axis"/>
@@ -109,35 +109,35 @@
   <line x1="678.7" y1="424" x2="772.7" y2="424" class="whisker-primary"/>
   <line x1="678.7" y1="416" x2="678.7" y2="432" class="whisker-primary"/>
   <line x1="772.7" y1="416" x2="772.7" y2="432" class="whisker-primary"/>
-  <rect x="678.7" y="408" width="47.0" height="32" rx="3" class="box-primary"/>
+  <rect x="678.7" y="408" width="47.0" height="32" rx="3.0" class="box-primary"/>
   <line x1="678.7" y1="408" x2="678.7" y2="440" class="median-primary"/>
   <text x="235" y="433" text-anchor="end" class="value">2.11e−8</text>
   <text x="42" y="473" class="label">PandaPy IK</text>
   <line x1="678.7" y1="464" x2="772.7" y2="464" class="whisker"/>
   <line x1="678.7" y1="456" x2="678.7" y2="472" class="whisker"/>
   <line x1="772.7" y1="456" x2="772.7" y2="472" class="whisker"/>
-  <rect x="678.7" y="448" width="47.0" height="32" rx="3" class="box"/>
+  <rect x="678.7" y="448" width="47.0" height="32" rx="3.0" class="box"/>
   <line x1="678.7" y1="448" x2="678.7" y2="480" class="median"/>
   <text x="235" y="473" text-anchor="end" class="value">2.11e−8</text>
   <text x="42" y="513" class="label">FrankIK</text>
-  <line x1="725.7" y1="504" x2="678.7" y2="504" class="whisker"/>
-  <line x1="725.7" y1="496" x2="725.7" y2="512" class="whisker"/>
+  <line x1="678.7" y1="504" x2="678.7" y2="504" class="whisker"/>
   <line x1="678.7" y1="496" x2="678.7" y2="512" class="whisker"/>
-  <rect x="677.2" y="488" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="496" x2="678.7" y2="512" class="whisker"/>
+  <rect x="677.2" y="488" width="3.0" height="32" rx="1.5" class="box"/>
   <line x1="678.7" y1="488" x2="678.7" y2="520" class="median"/>
   <text x="235" y="513" text-anchor="end" class="value">2.11e−8</text>
   <text x="42" y="553" class="label">GeoFIK</text>
-  <line x1="725.7" y1="544" x2="678.7" y2="544" class="whisker"/>
-  <line x1="725.7" y1="536" x2="725.7" y2="552" class="whisker"/>
+  <line x1="678.7" y1="544" x2="678.7" y2="544" class="whisker"/>
   <line x1="678.7" y1="536" x2="678.7" y2="552" class="whisker"/>
-  <rect x="677.2" y="528" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="536" x2="678.7" y2="552" class="whisker"/>
+  <rect x="677.2" y="528" width="3.0" height="32" rx="1.5" class="box"/>
   <line x1="678.7" y1="528" x2="678.7" y2="560" class="median"/>
   <text x="235" y="553" text-anchor="end" class="value">2.11e−8</text>
   <text x="42" y="593" class="label">SSIK (unseeded)</text>
-  <line x1="725.7" y1="584" x2="678.7" y2="584" class="whisker"/>
-  <line x1="725.7" y1="576" x2="725.7" y2="592" class="whisker"/>
+  <line x1="678.7" y1="584" x2="678.7" y2="584" class="whisker"/>
   <line x1="678.7" y1="576" x2="678.7" y2="592" class="whisker"/>
-  <rect x="677.2" y="568" width="3.0" height="32" rx="2" class="box"/>
+  <line x1="678.7" y1="576" x2="678.7" y2="592" class="whisker"/>
+  <rect x="677.2" y="568" width="3.0" height="32" rx="1.5" class="box"/>
   <line x1="678.7" y1="568" x2="678.7" y2="600" class="median"/>
   <text x="235" y="593" text-anchor="end" class="value">2.11e−8</text>
   <line x1="265.0" y1="612" x2="890.0" y2="612" class="axis"/>
@@ -158,35 +158,35 @@
   <line x1="350.8" y1="720" x2="464.5" y2="720" class="whisker-primary"/>
   <line x1="350.8" y1="712" x2="350.8" y2="728" class="whisker-primary"/>
   <line x1="464.5" y1="712" x2="464.5" y2="728" class="whisker-primary"/>
-  <rect x="387.0" y="704" width="31.1" height="32" rx="3" class="box-primary"/>
+  <rect x="387.0" y="704" width="31.1" height="32" rx="3.0" class="box-primary"/>
   <line x1="397.2" y1="704" x2="397.2" y2="736" class="median-primary"/>
   <text x="235" y="729" text-anchor="end" class="value">1.70e−15</text>
   <text x="42" y="769" class="label">PandaPy IK</text>
   <line x1="498.0" y1="760" x2="591.8" y2="760" class="whisker"/>
   <line x1="498.0" y1="752" x2="498.0" y2="768" class="whisker"/>
   <line x1="591.8" y1="752" x2="591.8" y2="768" class="whisker"/>
-  <rect x="503.0" y="744" width="36.0" height="32" rx="3" class="box"/>
+  <rect x="503.0" y="744" width="36.0" height="32" rx="3.0" class="box"/>
   <line x1="512.0" y1="744" x2="512.0" y2="776" class="median"/>
   <text x="235" y="769" text-anchor="end" class="value">8.03e−12</text>
   <text x="42" y="809" class="label">FrankIK</text>
   <line x1="498.0" y1="800" x2="589.8" y2="800" class="whisker"/>
   <line x1="498.0" y1="792" x2="498.0" y2="808" class="whisker"/>
   <line x1="589.8" y1="792" x2="589.8" y2="808" class="whisker"/>
-  <rect x="503.0" y="784" width="34.9" height="32" rx="3" class="box"/>
+  <rect x="503.0" y="784" width="34.9" height="32" rx="3.0" class="box"/>
   <line x1="512.0" y1="784" x2="512.0" y2="816" class="median"/>
   <text x="235" y="809" text-anchor="end" class="value">8.00e−12</text>
   <text x="42" y="849" class="label">GeoFIK</text>
   <line x1="437.9" y1="840" x2="512.5" y2="840" class="whisker"/>
   <line x1="437.9" y1="832" x2="437.9" y2="848" class="whisker"/>
   <line x1="512.5" y1="832" x2="512.5" y2="848" class="whisker"/>
-  <rect x="452.0" y="824" width="24.2" height="32" rx="3" class="box"/>
+  <rect x="452.0" y="824" width="24.2" height="32" rx="3.0" class="box"/>
   <line x1="462.5" y1="824" x2="462.5" y2="856" class="median"/>
   <text x="235" y="849" text-anchor="end" class="value">2.09e−13</text>
   <text x="42" y="889" class="label">SSIK (unseeded)</text>
   <line x1="791.6" y1="880" x2="886.1" y2="880" class="whisker"/>
   <line x1="791.6" y1="872" x2="791.6" y2="888" class="whisker"/>
   <line x1="886.1" y1="872" x2="886.1" y2="888" class="whisker"/>
-  <rect x="826.9" y="864" width="23.8" height="32" rx="3" class="box"/>
+  <rect x="826.9" y="864" width="23.8" height="32" rx="3.0" class="box"/>
   <line x1="839.0" y1="864" x2="839.0" y2="896" class="median"/>
   <text x="235" y="889" text-anchor="end" class="value">2.33e−1</text>
   <line x1="265.0" y1="908" x2="890.0" y2="908" class="axis"/>

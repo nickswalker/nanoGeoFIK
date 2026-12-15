@@ -2,7 +2,7 @@
 
 **nanoGeoFIK** is a high-performance fork of [**GeoFIK** (**Geo**metric **F**ranka **IK**)](https://github.com/PabloLopezCustodio/GeoFIK), an analytical geometric solver for the inverse kinematics (IK) of the Franka arm. It provides:
 
-* **7x–10x single-thread speedups** for the analytical joint solves, which take ~190–710 nanoseconds, and **~17x** for the numerical swivel solve, from ~163 µs to ~9.3 µs (see [Comparison vs Original GeoFIK](doc/comparison.md))
+* **7x–10x single-thread speedups** for the analytical joint solves, which take ~190–670 nanoseconds, and **~18x** for the numerical swivel solve, from ~163 µs to ~9.2 µs (see [Comparison vs Original GeoFIK](doc/comparison.md))
 * A new closed-form analytical solver for [q_5](doc/api_reference.md#franka_ik_q5)
 * Complete thread-safety with zero global state
 * **Singularity-free Stereographic SEW (Shoulder-Elbow-Wrist)** parameterization (Elias & Wen, 2024), eliminating vertical overhead algorithmic singularities and $180^\circ$ joint angle flips across the reachable workspace
