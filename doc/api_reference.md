@@ -64,13 +64,13 @@ enum class Frame : uint8_t {
 
 #### Functions That Only Calculate Joint Angles
 
-All IK functions return the number of solutions found as an `unsigned int` (from 0 to 8). Up to 8 solutions for joint angles are stored in an array `qsols` passed by reference by the caller (`std::array<std::array<double, 7>, 8>&`). 
+The joint-only solvers write candidate solutions to `qsols` and return the number of rows to inspect. Most overloads hold eight rows. The swivel solver also accepts a 16-row array. Batch and sweep calls store a separate count for each input in `counts`.
 
-Every solver returns 0 solutions, with all outputs `NAN`, for an input it cannot use: a non-finite position, rotation entry or redundancy parameter, a redundancy parameter beyond $10^9$ rad, custom joint limits (`LimitPreset::Custom`) beyond $10^9$ rad, or a rotation matrix with a non-positive determinant (a reflection).
+**Check all seven joint angles before using a row.** The count includes candidates that violate joint limits. With limit checking enabled, each out-of-range angle is set to `NAN`. Unused rows contain seven `NAN` entries.
 
-The q5, q6, q7 and swivel solvers generate the elbow-down assembly only where it has $q_4 < 0$, the only side the Panda and FR3 joint limits allow; with custom limits or none, elbow-down arms with $q_4 > 0$ are returned only by `franka_ik_q4`.
+Invalid inputs produce a count of zero and fill the solution arrays with `NAN`. The solvers reject non-finite pose entries or redundancy parameters, rotation matrices with a non-positive determinant, and redundancy parameters or custom joint bounds whose magnitude exceeds $10^9$ rad.
 
-If a branch solution does not exist / cannot be kinematically assembled, `NAN` (`std::numeric_limits<double>::quiet_NaN()`) is assigned to all 7 entries of that row. If a solution is geometrically valid but has individual joint angles outside the joint limits, `NAN` is assigned to those specific out-of-limit joint angles.
+If your custom limits allow elbow-down configurations with $q_4 > 0$, or you disable limits and need those configurations, use `franka_ik_q4`. The other solvers only consider elbow-down configurations with $q_4 < 0$.
 
 `ROE` should be orthonormal. The q5 and q6 solvers (and `franka_J_ik_q5` / `franka_J_ik_q6`) are especially sensitive, so they re-orthonormalize internally when needed. 
 
@@ -105,17 +105,8 @@ unsigned int franka_ik_q5(const std::array<double, 3>& r,
                           std::array<std::array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning = {});
 ```
-Solves the IK with $q_5$ as the free redundancy parameter in **closed form**. Locking $q_5$ couples the elbow-triangle angle with the wrist-cone angle, and the exact identities $\sin(q_5)=s_{6z}/\sin(\alpha_2)$ and $\cos(q_5)=-s_{6y}\cos(\gamma)$ (frame $C$ as defined in the paper[^1]) reduce the problem to a single scalar equation in the wrist-circle angle $\delta=\pi/4-q_7$.
+Solves the IK with $q_5$ fixed. The solver reduces the problem to a quartic polynomial, so it can usually find candidate solutions without sweeping over another joint. See the [derivation in the source](../nanogeofik.cpp#L2030-L2086).
 
-Writing the equation in the rotated variable:
-
-$$u=\delta-\psi,\qquad w=\cos u,\qquad \psi=\mathrm{atan2}(r_{O_7S}\cdot j_E,\; r_{O_7S}\cdot i_E),\qquad h=\lVert(r_{O_7S}\cdot i_E,\; r_{O_7S}\cdot j_E)\rVert$$
-
-makes $l^2=A-Bw$ affine in $w$, and multiplying through by $2b_2 l$ clears the radical in $\sin(\alpha_2)$'s denominator:
-
-$$2b_2 h\sin u \;=\; \sin(\beta_2)\,S_5\,(l^2-K) \;+\; \sigma\,\cos(\beta_2)\,S_5\sqrt{D},\qquad K=b_1^2-b_2^2,\quad D=4b_2^2l^2-(l^2-K)^2$$
-
-with $\sigma=\pm1$ selecting the elbow assembly. Squaring twice removes both remaining radicals, leaving a single **quartic polynomial in $w$** whose root set contains every root for both elbow assemblies and both signs of $\sin u$ simultaneously. Its real roots in $[-1,1]$ are isolated and refined to machine precision, converted to candidate angles $u=\pm\arccos w$, validated against the exact residual, and assembled into the complete solution set.
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q5` joint angle of joint 5 (radians).
@@ -173,9 +164,9 @@ void franka_ik_q7_batch(std::size_t n, const std::array<double, 3>* r,
                         std::array<std::array<double, 7>, 8>* qsols,
                         unsigned int* counts, const SolverTuning& tuning = {});
 ```
-Runs `franka_ik_q7(r[i], ROE[i], q7[i], qsols[i], tuning)` for `i < n` and stores each return value in `counts[i]`, several solves per SIMD instruction. Every sample gets the same row count, the same NaN entries and the same joints as `franka_ik_q7`, to round-off (about 1e-10 rad; near the shoulder singularity $q_1$ and $q_3$ individually carry round-off amplified by $1/|\sin q_2|$, as they do in `franka_ik_q7` itself).
+Solves `n` independent IK problems with $q_7$ fixed for each input, using SIMD where available. For input `i`, `qsols[i]` and `counts[i]` give the same results as a call to [`franka_ik_q7`](#franka_ik_q7), up to floating-point rounding. Near a shoulder singularity, small rounding differences can have a larger effect on $q_1$ and $q_3$.
 
-The kernel is selected at run time: eight lanes on AVX-512, four on AVX2 with FMA, and a plain `franka_ik_q7` loop on other CPUs and non-x86 targets. GCC builds use the four-lane kernel on AVX-512 machines unless compiled with AVX-512 enabled (e.g. `-march=native`), because GCC does not keep the eight-lane kernel in registers otherwise. Single core, GCC 15, Threadripper 9960X, relative to calling `franka_ik_q7` in a loop:
+The table shows speedups over a loop of individual calls on one Threadripper 9960X core with GCC 15.
 
 | Build | `franka_ik_q7_batch` | `franka_ik_q7_sweep` |
 | :--- | :--- | :--- |
@@ -206,21 +197,19 @@ unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                           std::array<std::array<double, 7>, 8>& qsols,
                           const SolverTuning& tuning = {});
 
-// Every arm: up to 16 rows.
+// Up to eight arm configurations, each with its shoulder flip.
 unsigned int franka_ik_swivel(const std::array<double, 3>& r,
                           const std::array<double, 9>& ROE,
                           const double theta,
                           std::array<std::array<double, 7>, 16>& qsols,
                           const SolverTuning& tuning = {});
 ```
-Solves the IK with the swivel angle $\theta$ as the free redundancy parameter. No closed-form solution exists for arbitrary swivel angles, so the solver sweeps joint 7's range: `n_points` samples evaluated in 8-lane SIMD batches (with runtime dispatch for AVX2 and AVX-512), each giving the swivel of both elbow assemblies (elbow-up, and elbow-down where it exists) on both joint-5 cone branches. Samples close to the edge of the elbow triangle or of the joint-5 cone are refined `n_fine_search` steps either side. Each triangle and cone edge is located exactly and added to the samples, with points inside it spaced evenly in the square root of the distance to the edge (near an edge the swivel moves as that square root). Every change of sign of the swivel error between neighbouring samples, and every near-tangent approach, is then refined by regula falsi or parabolic search against the exact swivel of the assembled arm, to $10^{-13}$ rad. Arms at joint 7's stops and at the cone's edges, where the swivel can reach $\theta$ without crossing it, are checked directly.
+Solves the IK for a specified swivel angle $\theta$ by numerically searching over the range of joint 7.
 
-* Every returned arm reproduces $\theta$ to within $10^{-10}$ rad (an arm that cannot get that close, because its swivel jumps across $\theta$ at a singular configuration, is dropped), and the pose to round-off. Near the edge of the joint-5 cone ($q_5 \approx \pm\pi/2$) or of the elbow triangle the swivel is computed only to about $10^{-13}$ rad over the distance to the edge, and the bound widens with it, to at most $10^{-8}$ rad.
-* Up to 4 arms are returned, each with its shoulder flip in the next row. A pose can have up to 8 arms at one swivel; arms with at least one row inside the joint limits are kept first, then elbow-up before elbow-down, then by $q_7$. The kept arms are returned elbow-up first, then in order of $q_7$.
-* The 16-row overload has room for 8 arms, and returns every arm found in the same order. More than 8 has not been seen; should a pose have them, the same preference picks which. To keep the 4 arms nearest a known configuration instead, see [`franka_ik_swivel_nearest`](#franka_ik_swivel_nearest).
-* Near a straight elbow ($q_4 \approx -0.46$, shoulder, elbow and wrist nearly in line) [`franka_swivel`](#franka_swivel) jumps by $\pi$ where it reorients the arm plane, and changes steeply; roots beside the jump are bracketed modulo $\pi$. Within about $10^{-6}$ rad of $q_7$ from the triangle's edge the swivel is ill-conditioned: `franka_swivel` of a returned row can differ from $\theta$ by up to about $10^{-9}$ rad, and a configuration closer to the edge than about $10^{-7}$ rad may not be found.
-* Across 40000 random Panda configurations the source configuration is among the returned rows in 99.9% of trials; every miss was a pose with more than 4 arms. For elbow-down ones ($-0.42 < q_4 < -0.07$), which more often have more than 4 arms, 99.5%. With 16 rows, all are found, also with $q_7$ at either stop.
-* Near the cone's fold an arm can be missed: with $q_5$ within $10^{-4}$ of $\pm\pi/2$, about 1 in 1000; within $10^{-6}$, 1 in 100; within $10^{-8}$, half of them, as the arm is then closer to the cone's edge in $q_7$ than the swivel can resolve. Exactly at $q_5 = \pm\pi/2$, about 1 in 1000 again.
+The solver returns each arm configuration and its shoulder flip in consecutive rows. Eight rows are enough for most poses. Use the 16-row overload to recover additional solutions, or [`franka_ik_swivel_nearest`](#franka_ik_swivel_nearest) to prioritize solutions near a known configuration.
+
+The search can miss solutions when the elbow is nearly straight or $q_5$ is very close to $\pm\pi/2$.
+
 * To solve one pose at many swivel angles, see [`franka_plan_swivel`](#franka_plan_swivel).
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
@@ -245,9 +234,10 @@ unsigned int franka_ik_swivel_nearest(
     const std::array<double, 7>& q_seed,
     std::array<std::array<double, 7>, 8>& qsols);
 ```
-Solves as the 16-row [`franka_ik_swivel`](#franka_ik_swivel) does, then keeps the 4 arms with a row nearest `q_seed`, such as the robot's current joints: the arm a tracking or teleoperation loop continues from is never crowded out by others.
+Use `q_seed` to favor solutions close to a known configuration, such as the robot's current joint angles. The solver searches as in the 16-row overload of [`franka_ik_swivel`](#franka_ik_swivel) and keeps up to four arm configurations.
 
-* Arms are returned nearest first, each followed by its shoulder flip. An arm's distance is that of its nearer row: Euclidean in joint space, with each difference wrapped to $[-\pi, \pi]$ when the tuning does not hold the joints to limits (`LimitPreset::None` or `check_joint_limits = false`). Arms with no row inside the limits come last.
+* Each arm and its shoulder flip occupy two consecutive rows. The closer valid row determines the pair’s rank. Check both rows to find the nearer solution.
+* Pairs are ordered by Euclidean distance in joint space, nearest first. Pairs with neither row inside the limits come last. With limit checking disabled, each angle difference is wrapped to $[-\pi, \pi]$ before computing the distance.
 * A non-finite `q_seed` yields 0 solutions with all outputs `NAN`, as do the inputs [`franka_ik_swivel`](#franka_ik_swivel) rejects.
 * The planned form solves from a [`SwivelPlan`](#franka_plan_swivel), with the plan's tuning.
 
@@ -272,11 +262,11 @@ unsigned int franka_J_ik_swivel(
 
 // And the 16-row forms of both, and franka_ik_swivel_nearest(plan, ...).
 ```
-Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $q_7$, which does not depend on $\theta$. `franka_plan_swivel` runs it once and keeps what it found; solving the plan at a swivel angle then costs only the root search, about a quarter of a direct call (2.5 µs against 9.2 µs on the [benchmark machine](comparison.md); planning costs 6.9 µs, a little less than one direct call). Use it to scan the self-motion of one pose, or to pick the best of many swivel angles.
+Create a `SwivelPlan` when you need to solve the same pose at several swivel angles. The plan saves the sweep over $q_7$ so each subsequent solve takes about a quarter of the time of a [direct call](#franka_ik_swivel). On the [benchmark machine](comparison.md), creating the plan takes 6.9 µs and each solve takes 2.5 µs, compared with 9.2 µs per direct call.
 
-* The rows are identical, bit for bit, to `franka_ik_swivel(r, ROE, theta, qsols, tuning)` (and likewise for the 16-row, Jacobian and nearest variants).
-* The plan keeps `tuning` (limits, `q1_sing`, sweep resolution) for every solve from it.
-* A `SwivelPlan` is an immutable, reference-counted handle: copies share one sweep, and threads may solve from one plan concurrently. A default-constructed plan, or one for an invalid, unreachable or reflected pose or an invalid tuning, yields 0 solutions with all outputs `NAN`; so do a non-finite $\theta$ or one beyond $10^9$ rad.
+* Each solve uses the original tuning and produces the same rows, bit for bit, as the corresponding direct call. This also applies to the 16-row, Jacobian and nearest variants.
+* Copies share the same immutable plan. Multiple threads can solve from it concurrently.
+* A default-constructed plan, an invalid or unreachable pose, or invalid tuning yields zero solutions with all outputs set to `NAN`. The same applies if $\theta$ is non-finite or its magnitude exceeds $10^9$ rad.
 
 ---
 
@@ -284,7 +274,7 @@ Nearly all of a [`franka_ik_swivel`](#franka_ik_swivel) call is the sweep over $
 
 The following functions include the optional parameter `Jacobian_ee` which specifies the target frame for the Jacobian. Note that this can be different from the end-effector frame of the IK (which is always $E$). When working with `Frame::Flange` or `Frame::Link6`, this parameter allows the user to obtain the Jacobian expressed in the desired frame directly without manual post-transformation.
 
-`Jsols` is an array of up to 8 Jacobian solutions (`std::array<std::array<std::array<double, 6>, 7>, 8>&`). Each solution `Jsols[i]` is a $7 \times 6$ matrix representing the **Jacobian transpose** ($J^T \in \mathbb{R}^{7 \times 6}$), where row $j \in [0, 6]$ contains the 6-element screw axis / spatial twist $[\boldsymbol{\omega}_j^T, \mathbf{v}_j^T]$ of joint $j+1$.
+`Jsols[i]` holds the **Jacobian transpose** for solution `i`. Each $7 \times 6$ matrix stores the twist $[\boldsymbol{\omega}_j^T, \mathbf{v}_j^T]$ of joint $j+1$ in row $j$. The array holds eight matrices, or 16 for the larger swivel overload.
 
 ---
 
@@ -324,7 +314,7 @@ unsigned int franka_J_ik_q5(
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
 ```
-Solves the IK with $q_5$ as the free redundancy parameter in closed form, generating the Jacobians and (optionally) the joint angles of all solutions. Same geometry and conventions as `franka_ik_q5`; Jacobians emerge from the screw axes at no extra cost.
+Computes the Jacobians and optionally the joint angles for the same solutions as [`franka_ik_q5`](#franka_ik_q5).
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `q5` joint angle of joint 5 (radians).
@@ -396,7 +386,7 @@ unsigned int franka_J_ik_swivel(
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
 
-// Every arm: up to 16 rows.
+// Up to eight arm configurations, each with its shoulder flip.
 unsigned int franka_J_ik_swivel(
     const std::array<double, 3>& r, const std::array<double, 9>& ROE,
     const double theta,
@@ -405,12 +395,12 @@ unsigned int franka_J_ik_swivel(
     const Frame Jacobian_ee = Frame::EndEffector,
     const SolverTuning& tuning = {});
 ```
-Solves the IK with the swivel angle as the free redundancy parameter, generating the Jacobians and (optionally) the joint angles of all solutions. Uses the same sweep and root search as `franka_ik_swivel`, and returns the same rows; the 16-row overload, those of the 16-row `franka_ik_swivel`.
+Computes the Jacobians and optionally the joint angles for the same solutions as the corresponding 8-row or 16-row overload of [`franka_ik_swivel`](#franka_ik_swivel).
 * `r` position vector of frame $E$ in base frame $O$ ($[x, y, z]^T$).
 * `ROE` rotation matrix of frame $E$ with respect to base frame $O$ (row-major order).
 * `theta` swivel angle in radians, parameterized via stereographic SEW (Elias & Wen, 2024[^2]).
-* `Jsols` array to store up to 8 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
-* `qsols` array to store up to 8 joint angle solutions.
+* `Jsols` array to store up to 8 or 16 Jacobian transpose solutions ($J^T \in \mathbb{R}^{7 \times 6}$).
+* `qsols` array to store up to 8 or 16 joint angle solutions.
 * `output` `Output::JointsAndJacobian` to fill `qsols` as well as `Jsols`, `Output::JacobianOnly` to skip joint-angle recovery. Required.
 * `Jacobian_ee` [optional] target frame for the Jacobian (`Frame::EndEffector`, `Frame::Flange`, or `Frame::Link6`; default: `Frame::EndEffector`). Any other frame returns 0 solutions. 
 * `tuning` [optional] `SolverTuning`; singularity fallbacks and sweep resolution. See [Solver Tuning](#solver-tuning).
@@ -469,14 +459,12 @@ Returns the joint angles given a Jacobian transpose matrix and orientation of th
 ```cpp
 double franka_swivel(const std::array<double, 7>& q);
 ```
-Calculates the swivel angle $\theta$ for a given joint configuration $q$ using the stereographic SEW (shoulder-elbow-wrist) parameterization (Elias & Wen, 2024[^2]).
-
-The swivel angle $\theta \in [-\pi, \pi]$ defines the rotation of the elbow circle around the shoulder-to-wrist axis $\mathbf{u}_{O_7S}$. A reference normal $\mathbf{n}_1$ is constructed via conformal stereographic projection from the south pole $(-z)$, placing the single mathematical projection ray pointing vertically downward into the robot's base/table where it is physically unreachable. This eliminates the algorithmic singularities and $180^\circ$ phase flips that occur when crossing the vertical axis in conventional cylindrical SEW representations.
+Computes the swivel angle, which describes the elbow's position around the shoulder-to-wrist axis. The stereographic SEW parameterization of Elias and Wen[^2] avoids the discontinuity that conventional SEW angles encounter when the wrist passes directly above the shoulder.
 
 * `q` joint angles in radians ($[q_1, q_2, \dots, q_7]$).
 * **Returns**: swivel angle $\theta \in [-\pi, \pi]$ in radians.
-* Forms an exact roundtrip pair with [`franka_ik_swivel`](#franka_ik_swivel) and [`franka_J_ik_swivel`](#franka_j_ik_swivel): passing a valid solution `qsols[i]` back into `franka_swivel` reproduces the input $\theta$ to numerical precision.
-* **Cost**: ~65 ns (one forward kinematics pass to extract elbow axis $\mathbf{s}_4$ and wrist position $\mathbf{r}_7$; see [benchmark setup](comparison.md)).
+* Passing a valid row from [`franka_ik_swivel`](#franka_ik_swivel) or [`franka_J_ik_swivel`](#franka_j_ik_swivel) back into this function normally recovers the requested angle to numerical precision, modulo $2\pi$. Accuracy can decrease near singularities.
+* A call takes about 65 ns on the [benchmark machine](comparison.md).
 
 ---
 
@@ -571,17 +559,9 @@ Each solver uses the subset that applies to it: `q1_sing` everywhere,
 `q7_sing` for q4/q5/q6, `n_points`/`n_fine_search` for swivel, and the limit
 settings for every solver.
 
-At a shoulder (type-1) singularity, $|\sin q_2| \le 10^{-8}$, only $q_1 + q_3$
-is determined; every solver sets $q_1$ to `q1_sing`. Rows there reproduce the
-pose to about $10^{-8}$ (m or rad), not to round-off, and the swivel solvers'
-rows reproduce $\theta$ to about the same.
+Use `q1_sing` to choose $q_1$ at a shoulder singularity (type 1). When $|\sin q_2| \le 10^{-8}$, the pose determines only the sum $q_1 + q_3$. Pose and swivel errors can reach about $10^{-8}$ m or rad here.
 
-At a type-2 singularity (axis 7 passing within 1e-5 m of the shoulder),
-$q_4$, $q_5$ and $q_6$ change by at most a few $10^{-4}$ rad along the
-self-motion, so most values are out of reach and the q4/q5/q6 solvers return
-0 solutions for them. A reachable value returns, for each arm that reaches it,
-the configuration nearest `q7_sing` along the self-motion, holding the locked
-joint exactly. Such a call costs about 25 µs.
+Use `q7_sing` to indicate your preferred $q_7$ when joint 7's axis passes within $10^{-5}$ m of the shoulder (type 2). In this case, $q_4$, $q_5$ and $q_6$ vary very little as the arm moves while holding the pose. Most requested values are unreachable. For each arm that can reach the requested value, the q4, q5 and q6 solvers keep the locked joint fixed and choose the configuration nearest `q7_sing`.
 
 The swivel solvers return 0 solutions unless `2 <= n_points <= 1000` and
 `n_fine_search <= 100`.

@@ -2027,7 +2027,7 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 }
 
 // ============================================================================
-// q5 locking
+// Derivation of the q5 quartic
 // ============================================================================
 //
 // The paper (Sec. 2) leaves the q5 solver to future work.  Eliminating the
@@ -2062,14 +2062,14 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 // square roots.  With l^2 = A - B*w (A = |r_O7S|^2 + a7^2, B = 2*a7*h),
 //
 //   sz  = h*sin(u)/l,
-//   sa2 = [sin(b2)*(l^2 - K) + s*cos(b2)*sqrt(D)] / (2*b2*l),
+//   sa2 = [sin(beta2)*(l^2 - K) + s*cos(beta2)*sqrt(D)] / (2*b2*l),
 //   K   = b1^2 - b2^2,   D = 4*b2^2*l^2 - (l^2 - K)^2,
 //
 // where s = +-1 selects the elbow assembly.  The single power of l in sa2's
 // denominator is exactly the one sz carries, so multiplying F = 0 through by
 // 2*b2*l clears it completely:
 //
-//   2*b2*h*sin(u) = S5*[sin(b2)*(l^2 - K) + s*cos(b2)*sqrt(D)].
+//   2*b2*h*sin(u) = S5*[sin(beta2)*(l^2 - K) + s*cos(beta2)*sqrt(D)].
 //
 // What is left is linear in w (l^2 - K), quadratic in w (D), and carries the
 // two radicals sin(u) = e*sqrt(1 - w^2) and sqrt(D).  Squaring twice removes
@@ -2077,12 +2077,12 @@ unsigned int franka_ik_q6(const array<double, 3>& r,
 // in w,
 //
 //   T(w)^2 - 4*Q^2*p(w)^2*(1 - w^2) = 0,
-//   Q = 2*b2*h,   p(w) = S5*sin(b2)*(l^2 - K),   M = S5*cos(b2),
+//   Q = 2*b2*h,   p(w) = S5*sin(beta2)*(l^2 - K),   M = S5*cos(beta2),
 //
 // a quartic in w whose root set contains every root of F for both elbow
 // assemblies and both signs of sin(u) at once.  One quartic therefore
-// replaces the whole scan: its real roots in [-1, 1] are enumerated exactly,
-// each gives the two candidate angles u = +-acos(w), and evaluating F picks
+// replaces the sweep. We isolate its real roots in [-1, 1], then check
+// both candidate angles u = +-acos(w) for each root. Evaluating F picks
 // out which of the four sign combinations each candidate actually solves.
 //
 // An assembled arm must reproduce the requested joint value this closely.
