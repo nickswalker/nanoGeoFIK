@@ -296,13 +296,14 @@ static inline void sincos(const double x, double& sin_out, double& cos_out) {
 #define NANOGEOFIK_COLD
 #endif
 
-// Runtime CPU dispatch for the public solvers (GCC on x86-64 ELF).  Each entry
+// Runtime CPU dispatch for the public solvers (GCC 12+ on x86-64 ELF; older
+// versions cannot dispatch on x86-64 levels).  Each entry
 // point is cloned for x86-64-v4 and -v3, with its helpers inlined, so the
 // vectorized kernels get AVX2/AVX-512 and FMA where the CPU has them; the
 // IFUNC resolver picks a clone once per call.  Clones may differ by an ulp
 // where a mul/add pair contracts into an fma.
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && \
-    defined(__ELF__)
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12 && \
+    defined(__x86_64__) && defined(__ELF__)
 #define NANOGEOFIK_TARGET_CLONES \
   __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
 #else
@@ -6298,11 +6299,26 @@ unsigned int franka_ik_swivel_nearest(const SwivelPlan& plan,
 #endif
 #define NANOGEOFIK_LANES_INLINE static inline __attribute__((always_inline))
 
+// Spelled out per width: GCC before 15 drops a vector_size that depends on a
+// template parameter, leaving plain scalars.
+template <int N>
+struct Q7LaneTypes;
+template <>
+struct Q7LaneTypes<4> {
+  typedef double V __attribute__((vector_size(32)));
+  typedef long long M __attribute__((vector_size(32)));
+};
+template <>
+struct Q7LaneTypes<8> {
+  typedef double V __attribute__((vector_size(64)));
+  typedef long long M __attribute__((vector_size(64)));
+};
+
 template <int N>
 struct Q7Lanes {
   static constexpr int kLanes = N;
-  typedef double V __attribute__((vector_size(N * sizeof(double))));
-  typedef long long M __attribute__((vector_size(N * sizeof(long long))));
+  typedef typename Q7LaneTypes<N>::V V;
+  typedef typename Q7LaneTypes<N>::M M;
 
   NANOGEOFIK_LANES_INLINE V splat(const double x) {
     V v;
